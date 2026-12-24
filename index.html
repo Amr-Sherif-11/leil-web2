@@ -2220,6 +2220,15 @@ window.LeilFiles = (function () {
             '<div class="row-inline"><button class="mini gold" data-act="local-load">نزّل الموديل وشغّله</button>' +
             '<button class="mini" data-act="nav" data-view="settings">إعدادات المحلي</button></div></div>';
         })() : '') +
+        ((!isDesktop() && !LOCAL.isLoaded() && S.engine !== 'cloud') ? (function () {
+          const ch = LOCAL.choices('gpu').find(x => x.id === 'fast') || {};
+          return '<div class="card devcard"><h3>المحلي على الموبايل<span class="st">اختياري</span></h3>' +
+            '<p class="small">المتصفح على الموبايل بيشغّل موديل صغير على جهازك — من غير مفتاح ولا نت بعد التحميل.</p>' +
+            '<p class="small" style="color:var(--gold)"><b>بصراحة:</b> قِست المحلي على نواتين بـWebGPU متاح: <b>٠.٥ كلمة/ثانية</b>. يعني رد قصير ممكن ياخد دقيقة. ينفع للأسئلة القصيرة — مش للشغل التقيل.</p>' +
+            '<p class="small">أصغر موديل: <b>' + esc(ch.hint || 'SmolLM2 360M') + '</b> — ' + esc(ch.size || '~250 ميجا') + ' تحميل مرة واحدة، ولو النت قطع تقدر تدوس تاني.</p>' +
+            '<div class="row-inline"><button class="mini gold" data-act="nav" data-view="settings">نزّل موديل صغير</button>' +
+            '<button class="mini" data-act="set-cloud">فعّل السحابة مؤقتاً</button></div></div>';
+        })() : '') +
         ((!isDesktop() && !(window.matchMedia && matchMedia('(display-mode: standalone)').matches) && localStorage.getItem('leil.installHint') !== 'off')
           ? '<div class="install"><div><b>ضيف ليل لشاشتك الرئيسية</b><span>من قائمة المتصفح ⋮ ← «إضافة إلى الشاشة الرئيسية». يفتح زي تطبيق وبيشتغل أوفلاين للواجهة والذاكرة.</span></div>' +
             '<button class="mini" data-act="install-off">تمام</button></div>' : '') + '</div>';
@@ -2596,7 +2605,8 @@ window.LeilFiles = (function () {
       '<p class="small" style="color:var(--gold)">قبل ما تنزّل: التحميل مرة واحدة ويفضل على جهازك. السرعة المتوقعة: بـWebGPU عشرات التوكنات في الثانية · بالمعالج <b>٠.٥ توكن/ث</b> (قِستها فعلاً) — يعني لو جهازك مش مسرّع، المحلي هيبقى بطيء ومش هينفع للشغل اليومي.</p>' +
       '<div class="row"><select id="local-choice" style="background:var(--bg2);border:1px solid var(--line);color:var(--txt);border-radius:10px;padding:9px">' +
       LOCAL.choices(S.localBackend === 'cpu' ? 'cpu' : 'gpu').map(ch => '<option value="' + ch.id + '"' + (S.localChoice === ch.id ? ' selected' : '') + '>' + ch.label + ' · ' + ch.size + '</option>').join('') + '</select>' +
-      '<button class="mini gold" data-act="local-load">حمّل وشغّل</button><button class="mini" data-act="local-test">اختبار</button><button class="mini" data-act="local-cancel">إلغاء</button>' +
+      '<button class="mini gold" data-act="local-load">نزّل الموديل (' + esc((LOCAL.choices(S.localBackend === 'cpu' ? 'cpu' : 'gpu').find(x => x.id === (S.localChoice || 'fast')) || {}).size || '') + ') وشغّله</button>' +
+      '<button class="mini" data-act="local-test">اختبار</button><button class="mini" data-act="local-cancel">إلغاء</button>' +
       ((S.localChoice || 'fast') !== 'fast' || localState.loading ? '<button class="mini" data-act="local-smaller">جرّب موديل أصغر</button>' : '') + '</div>' +
       '<p class="small" style="margin-top:8px"><b>' + esc(cap.text) + '</b></p>' +
       '<div class="switch"><div><b>ميزانية الجهاز للمحلي</b><small>كام من قوة جهازك ياخد ليل</small></div>' +
@@ -2726,7 +2736,7 @@ window.LeilFiles = (function () {
     try { await ensureSummary(c); } catch (e) {}
     if (S.sovereign && !LOCAL.isLoaded()) {
       c.msgs.push({ role:'assistant', provider:'محلي', route:'سيادي',
-        content:'**الموديل المحلي مش محمّل على جهازك لسه.**\n\nالوضع السيادي شغال — مفيش أي طلب بيطلع بره الجهاز، فمش هبعت رسالتك لحد.\n\nنزّل الموديل من **الإعدادات ← المحرك المحلي** (تحميل مرة واحدة بس، بعد كده كل حاجة على جهازك).\n\nولو عايز تستخدم السحابة، فعّلها من الإعدادات وهي مكتوب جنبها إنها بتبعت كلامك لشركة بره.', ts:Date.now() });
+        content:'**الموديل المحلي مش محمّل على جهازك لسه.**\n\nالوضع السيادي شغال — مفيش أي طلب بيطلع بره الجهاز، فمش هبعت رسالتك لحد.\n\nقدامك حلين:\n\n**١. نزّل موديل صغير (مرة واحدة):** الإعدادات ← المحرك المحلي ← «أسرع · ~٢٥٠ ميجا» ← نزّل الموديل. بعدها ليل بيرد من جهازك من غير نت.\n\n**٢. فعّل السحابة مؤقتاً:** الإعدادات ← «اسمح بالسحابة» — مكتوب جنبها إنها بتبعت كلامك لشركة بره. اقفلها تاني في أي وقت.\n\n' + (isDesktop() ? 'على الكمبيوتر المحلي بينفع للشغل اليومي. ' : 'على الموبايل المحلي بطيء — قِسته **٠.٥ كلمة/ثانية** على نواتين، يعني رد قصير ممكن ياخد دقيقة. ينفع للأسئلة القصيرة، والشغل التقيل أسهل على نسخة الكمبيوتر. '), ts:Date.now() });
       saveChats(); render(); return;
     }
     const routeCat = classifyRequest(text, { offline: S.engine === 'local' });
