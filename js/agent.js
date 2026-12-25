@@ -11,7 +11,10 @@ window.LeilAgent = (function () {
     'TOOL: search_files q=كلمة\n' +
     'TOOL: memory q=كلمة\n' +
     'TOOL: write_file path=اسم الملف content=النص\n' +
+    'TOOL: edit_file path=اسم الملف find=النص القديم replace=النص الجديد\n' +
     'TOOL: run_code lang=python code=الكود\n' +
+    'TOOL: git sub=status|diff|log path=مجلد المشروع\n' +
+    'TOOL: run_tests path=مجلد المشروع\n' +
     'اكتب الأداة بس لو محتاجها فعلاً، وسطر واحد لكل أداة. بعد ما ترجعلك النتيجة كمّل واكتب الجواب.';
   const REVIEW_SYS = 'انت مراجع. مهمتك تلقى أخطاء واقعية بس: معلومة غلط، رقم غلط، أو ادعاء مش موجود في المعلومات المتاحة.\n' +
     'مش مهمتك الأسلوب ولا الطول ولا الكمال. لو مفيش خطأ واقعي اكتب كلمة واحدة: سليم\n' +
@@ -46,12 +49,39 @@ window.LeilAgent = (function () {
   }
   function parseTools(text) {
     const calls = [], keep = [];
-    String(text || '').split('\n').forEach(function (ln) {
+    const lines = String(text || '').split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      if (/^\s*(?:TOOL|أداة|الاداة|الأداة)\s*[:：]\s*[A-Za-z_\u0621-\u064A]+\s*$/.test(lines[i]) && lines[i + 1] && /^\s*[A-Za-z_]+\s*=/.test(lines[i + 1])) {
+        lines[i] = lines[i] + ' ' + lines[i + 1].trim();
+        lines.splice(i + 1, 1);
+      }
+    }
+    lines.forEach(function (ln) {
       const m = ln.match(/^\s*(?:TOOL|أداة|الاداة|الأداة)\s*[:：]\s*([A-Za-z_\u0621-\u064A]+)\s*(.*)$/i);
-      if (m) calls.push({ name: m[1].toLowerCase(), args: parseArgs(m[2]), raw: ln.trim() });
+      if (m) {
+        const name = m[1].toLowerCase();
+        const args = parseArgs(m[2]);
+        /* أسماء بديلة دارجة عند الموديلات الصغيرة */
+        if (args.file && !args.path) args.path = args.file;
+        if (args.filename && !args.path) args.path = args.path || args.filename;
+        if (args.old && !args.find) args.find = args.old;
+        if (args.before && !args.find) args.find = args.before;
+        if (args.new && !args.replace) args.replace = args.new;
+        if (args.after && !args.replace) args.replace = args.after;
+        if (args.key && !args.path) args.path = args.key;
+        calls.push({ name: name, args: args, raw: ln.trim() });
+      }
       else keep.push(ln);
     });
     return { calls: calls, clean: keep.join('\n').replace(/\n{3,}/g, '\n\n').trim() };
+  }
+
+  /* فك المحتوى لو الموديل بعته بشكل JSON-مهرّب */
+  function unescapeArg(v) {
+    let t = String(v == null ? '' : v);
+    if (/^".*"$/s.test(t)) { try { return JSON.parse(t); } catch (e) {} }
+    if (t.indexOf('\\n') >= 0) t = t.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\"/g, '"');
+    return t;
   }
 
   function trunc(s, n) { s = String(s || ''); return s.length > n ? s.slice(0, n) + '\n…(اتقطع)' : s; }
@@ -74,9 +104,24 @@ window.LeilAgent = (function () {
       },
       write_file: async function (a) {
         if (!a.path) return { ok: false, out: 'لازم تحدد path=اسم الملف' };
+        /* الموديل ساعات بيبعت المحتوى ملفوف في علامات اقتباس مع \n حرفية — بنفكها */
+        a.content = unescapeArg(a.content);
         const j = await J(base + '/api/fs?op=write', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: a.path, text: a.content || '' }) });
         if (j.error) return { ok: false, out: j.error };
         return { ok: true, out: 'اتكتب: ' + a.path + ' (' + (j.bytes || 0) + ' بايت)' };
+      },
+      edit_file: async function (a) {
+        if (!a.path || a.find == null) return { ok: false, out: 'لازم path= و find= (والأفضل replace=)' };
+        const find = unescapeArg(a.find), rep = unescapeArg(a.replace == null ? '' : a.replace);
+        const cur = await J(base + '/api/fs?op=read&path=' + encodeURIComponent(a.path));
+        if (cur.error) return { ok: false, out: cur.error };
+        const txt = String(cur.text || '');
+        const i = txt.indexOf(find);
+        if (i < 0) return { ok: false, out: 'مفيش النص ده في الملف — اقرا الملف الأول وابعت النص بالحرف' };
+        const next = txt.slice(0, i) + rep + txt.slice(i + find.length);
+        const w = await J(base + '/api/fs?op=write', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: a.path, text: next }) });
+        if (w.error) return { ok: false, out: w.error };
+        return { ok: true, out: 'اتعدل: ' + a.path + ' (استبدال واحد)' };
       },
       search_files: async function (a) {
         if (!a.q) return { ok: false, out: 'لازم تحدد q=الكلمة' };
@@ -90,6 +135,17 @@ window.LeilAgent = (function () {
         const j = await J(base + '/api/mem?max=2000&q=' + encodeURIComponent(q));
         if (!j.items || !j.items.length) return { ok: true, out: 'مفيش ذكريات مرتبطة بـ «' + q + '».' };
         return { ok: true, out: j.items.map(function (it) { return '- ' + String(it.text).replace(/\s+/g, ' ').slice(0, 300); }).join('\n') };
+      },
+      git: async function (a) {
+        const sub = a.sub || 'status';
+        const j = await J(base + '/api/fs?op=git&sub=' + encodeURIComponent(sub) + (a.path ? '&path=' + encodeURIComponent(a.path) : ''));
+        if (j.error) return { ok: false, out: j.error };
+        return { ok: !!j.ok, out: trunc('git ' + sub + ':\n' + (j.out || '(فاضي)'), 1200) };
+      },
+      run_tests: async function (a) {
+        const j = await J(base + '/api/fs?op=test' + (a.path ? '&path=' + encodeURIComponent(a.path) : ''));
+        if (j.error) return { ok: false, out: j.error };
+        return { ok: !!j.ok, out: trunc((j.ok ? 'الاختبارات نجحت: ' : 'الاختبارات فشلت: ') + (j.cmd || '') + '\n' + (j.out || ''), 1200) };
       },
       run_code: async function (a) {
         const code = a.code || a.script || '';
@@ -155,7 +211,15 @@ window.LeilAgent = (function () {
         if (Date.now() - t0 > budgetMs) break;
         const r = await say(sys + TOOL_DOC, msgs, null, 'medium', plan.length ? 620 : 900);
         const parsed = parseTools(r.text);
-        if (!parsed.calls.length) { answer = parsed.clean || r.text; break; }
+        if (!parsed.calls.length) {
+          const needsTool = /(ملف|مجلد|صلّح|اصلح|عدّل|عدل|شغّل|شغل|اختبر|اختبارات|demo|\.[a-z]{2,4}\b)/i.test(text);
+          if (round === 0 && needsTool && budget > 0) {
+            msgs = msgs.concat([{ role: 'assistant', content: r.text }, { role: 'user', content:
+              'مطلوب منك استخدام أداة الآن. اكتب سطر واحد بس بالشكل: TOOL: اسم_الأداة مفتاح=قيمة — من غير أي كلام تاني.' }]);
+            continue;
+          }
+          answer = parsed.clean || r.text; break;
+        }
         msgs = msgs.concat([{ role: 'assistant', content: r.text }]);
         for (const c of parsed.calls) {
           if (budget <= 0) break;
@@ -178,6 +242,25 @@ window.LeilAgent = (function () {
       events({ t: 'step', i: i, state: 'done', text: answer });
     }
     let draft = stepOut.length > 1 ? stepOut.join('\n\n') : (stepOut[0] || '');
+
+    /* ٢.٥) احتياطي حتمي: كود في الرد + مسار ملف + مفيش كتابة => نعرض تطبيقه بموافقة */
+    try {
+      const wrote = tools.some(function (x) { return (x.name === 'write_file' || x.name === 'edit_file') && x.ok; });
+      const pathHit = String(text).match(/([\w\-./]+\.(?:js|py|json|md|txt|html|css|ts|tsx|jsx|c|cpp|java))\b/);
+      const fence = /```[a-zA-Z0-9]*\n([\s\S]*?)```/.exec(String(draft || ''));
+      if (!wrote && pathHit && fence && fence[1].trim().length > 10 && o.confirm) {
+        const targetPath = pathHit[1];
+        const code = fence[1];
+        let ok = false;
+        try { ok = await o.confirm({ path: targetPath, code: code }); } catch (e) { ok = false; }
+        if (ok) {
+          const w = await T.write_file({ path: targetPath, content: code });
+          tools.push({ name: 'write_file', args: { path: targetPath }, ok: !!w.ok, out: String(w.out || '').slice(0, 300) });
+          events({ t: 'tool', name: 'write_file', args: { path: targetPath }, state: w.ok ? 'ok' : 'err', out: String(w.out || '').slice(0, 200) });
+          if (w.ok) draft = draft + '\n\n(اتكتب الكود ده في ' + targetPath + ')';
+        }
+      }
+    } catch (e) {}
 
     /* ٣) المراجعة الذاتية */
     events({ t: 'phase', name: 'review' });

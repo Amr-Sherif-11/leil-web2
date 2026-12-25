@@ -1,5 +1,6 @@
 /* Leil — personal AI agent (single page, no build step) */
 (function () {
+  const APP_VER = (function () { try { return new URL(document.currentScript.src).searchParams.get('v') || '1'; } catch (e) { return '1'; } })();
   const $ = s => document.querySelector(s);
   const SKILLS = (window.LEIL_SKILLS || []).concat(window.LEIL_SKILLS_EXTRA || []);
   const E = window.LeilEngine;
@@ -3056,7 +3057,7 @@
     $('#btn-drawer-close').addEventListener('click', closeDrawer);
     $('#scrim').addEventListener('click', closeDrawer);
     document.querySelectorAll('.nav-btn').forEach(b => b.addEventListener('click', () => { view = b.getAttribute('data-view'); render(); }));
-    if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+    if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js?v=' + APP_VER).catch(() => {});
     /* نحمّل المحادثات والذاكرة من IndexedDB قبل أول رسم */
     if (window.LeilStore) {
       try {

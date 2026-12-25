@@ -1012,6 +1012,33 @@ async function handle(req, res) {
         walk(abs, 0);
         return jj({ q: q, hits: hits });
       }
+      if (op === 'git') {
+        const projDir = safe(u.searchParams.get('path') || '.') || ROOTFS;
+        const sub = String(u.searchParams.get('sub') || 'status');
+        const map = { status: ['status', '--short'], diff: ['diff', '--stat'], 'diff-full': ['diff'], log: ['log', '--oneline', '-5'] };
+        const args = map[sub];
+        if (!args) return jj({ error: 'sub غير معروف (status|diff|diff-full|log)' }, 400);
+        const r = require('child_process').spawnSync('git', args, { cwd: projDir, timeout: 8000, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME } });
+        const out = String((r.stdout || '') + (r.stderr || ''));
+        if (r.error) return jj({ ok: false, error: 'git مش متاح على الجهاز: ' + String(r.error.message || r.error) });
+        return jj({ ok: r.status === 0, sub: sub, out: out.slice(0, 6000), code: r.status });
+      }
+      if (op === 'test') {
+        const projDir = safe(u.searchParams.get('path') || '.') || ROOTFS;
+        const has = n => fs.existsSync(path.join(projDir, n));
+        let cmd = null, args = [];
+        if (has('package.json')) {
+          let pkg = {}; try { pkg = JSON.parse(fs.readFileSync(path.join(projDir, 'package.json'), 'utf8')); } catch (e) {}
+          if (pkg.scripts && pkg.scripts.test) { cmd = process.platform === 'win32' ? 'npm.cmd' : 'npm'; args = ['test', '--silent']; }
+        }
+        if (!cmd && (has('tests') || has('test') || has('pytest.ini') || has('pyproject.toml'))) {
+          cmd = process.platform === 'win32' ? 'python' : 'python3'; args = ['-m', 'pytest', '-q'];
+        }
+        if (!cmd) return jj({ ok: false, error: 'مفيش اختبارات معروفة في مجلد العمل (package.json scripts.test أو pytest)' }, 400);
+        const r = require('child_process').spawnSync(cmd, args, { cwd: projDir, timeout: 60000, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: 'C.UTF-8' } });
+        const out = String((r.stdout || '') + (r.stderr || ''));
+        return jj({ ok: r.status === 0, cmd: cmd + ' ' + args.join(' '), code: r.status, out: out.slice(-6000) });
+      }
       if (op === 'write') {
         let raw = '';
         req.on('data', c => { raw += c; if (raw.length > 2e6) req.destroy(); });

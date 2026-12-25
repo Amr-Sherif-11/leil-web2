@@ -1,9 +1,11 @@
-const CACHE = 'leil-v108';
-const SHELL = ['./','./index.html','./app.css','./manifest.webmanifest',
-  './icons/icon-192.png','./icons/icon-512.png','./icons/apple-touch-icon.png',
-  './js/skills.js?v=108','./js/catalog.js?v=108','./js/skills-extra.js?v=108','./js/providers.js?v=108',
-  './js/local-gpu.js?v=108','./js/cpu.js?v=108','./js/local.js?v=108','./js/check.js?v=108',
-  './js/learn.js?v=108','./js/why.js?v=108','./js/files.js?v=108','./js/security.js?v=108','./js/custom.js?v=108','./js/wllama-run.js?v=108','./js/models.js?v=108','./js/store.js?v=108','./vendor/pdf.min.js','./js/app.js?v=108'];
+/* كاش الـPWA: رقم النسخة بيتاخد من اللي في index.html وقت التسجيل — مش مكتوب بإيد هنا */
+const V = (new URL(self.location.href).searchParams.get('v') || '1');
+const CACHE = 'leil-v' + V;
+const SHELL = ['./', './index.html', './app.css?v=' + V, './manifest.webmanifest',
+  './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png',
+  './js/skills.js?v=' + V, './js/catalog.js?v=' + V, './js/skills-extra.js?v=' + V, './js/providers.js?v=' + V,
+  './js/local-gpu.js?v=' + V, './js/cpu.js?v=' + V, './js/local.js?v=' + V, './js/check.js?v=' + V,
+  './js/learn.js?v=' + V, './js/why.js?v=' + V, './js/files.js?v=' + V, './js/security.js?v=' + V, './js/custom.js?v=' + V, './js/wllama-run.js?v=' + V, './js/models.js?v=' + V, './js/store.js?v=' + V, './vendor/pdf.min.js', './js/app.js?v=' + V];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).catch(() => {}).then(() => self.skipWaiting()));
