@@ -1643,7 +1643,7 @@
   }
 
   /* لوحة الأمان: خزنة المفاتيح + آخر سجل تدقيق + سياسة الأدوات */
-  let SECP = { audit: [], vaultIds: [], snaps: [], loaded: false };
+  let SECP = { audit: [], vaultIds: [], snaps: [], policy: [], loaded: false };
   async function secLoad() {
     try {
       const a = await (await fetch(bridgeBase() + '/api/audit?tail=8')).json();
@@ -1657,7 +1657,20 @@
       const sn = await (await fetch(bridgeBase() + '/api/fs?op=snapshots')).json();
       SECP.snaps = sn.items || [];
     } catch (e) { SECP.snaps = []; }
+    try {
+      const po = await (await fetch(bridgeBase() + '/api/policy')).json();
+      SECP.policy = po.levels || [];
+    } catch (e) { SECP.policy = []; }
     SECP.loaded = true;
+  }
+  function policyBlock() {
+    const L = SECP.policy || [];
+    if (!L.length) return '';
+    const rows = L.map(function (l) {
+      const nm = l.n === 4 ? 'var(--danger)' : (l.n === 3 ? 'var(--warn,#d9a441)' : 'var(--text)');
+      return '<div class="small" style="margin-top:4px"><b style="color:' + nm + '">' + esc(l.n) + '. ' + esc(l.name) + '</b> — ' + esc(l.behavior) + '</div>';
+    }).join('');
+    return '<div style="margin-top:8px"><b class="small">سياسة الأوامر (٤ مستويات)</b>' + rows + '</div>';
   }
   function snapBlock() {
     const items = (SECP.snaps || []).slice(0, 6);
@@ -1683,6 +1696,7 @@
       '<p class="small"><b>تنفيذ الكود:</b> معزول (bwrap على لينكس، sandbox-exec على ماك، بلا عزل على ويندوز) + مهلة ١٠ ثواني.</p>' +
       '<p class="small"><b>التصفح:</b> أي عنوان — بس اللي جاي من محتوى صفحة لازم تأكيدك.</p>' +
       '<div style="margin-top:6px"><b class="small">آخر العمليات</b>' + rows + '</div>' +
+      policyBlock() +
       snapBlock() +
       '<div class="row-inline" style="margin-top:8px"><button class="mini" data-act="sec-refresh">حدّث</button></div></div>';
   }
@@ -2926,7 +2940,7 @@
       if (!fsAvailable()) { toast('محتاجة نسخة الكمبيوتر'); return; }
       FS.confirm = false; render();
       toast('بشغّل…');
-      fetch(bridgeBase() + '/api/run', { method:'POST', headers:{ 'Content-Type':'application/json' }, body: JSON.stringify({ lang: FS.lang || 'js', code: FS.code }) })
+      fetch(bridgeBase() + '/api/run', { method:'POST', headers:{ 'Content-Type':'application/json' }, body: JSON.stringify({ lang: FS.lang || 'js', code: FS.code, approved: true }) })
         .then(function (r) { return r.json(); })
         .then(function (j) {
           FS.runOut = j.stdout || j.error || ''; FS.runErr = j.stderr || '';

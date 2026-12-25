@@ -189,7 +189,7 @@ window.LeilAgent = (function () {
         let ok = false;
         try { ok = await cfg.confirm({ lang: lang, code: code }); } catch (e) { ok = false; }
         if (!ok) return { ok: false, out: 'المستخدم رفض تشغيل الكود. كمّل من غير تشغيل.' };
-        const j = await J(base + '/api/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lang: lang, code: code }) });
+        const j = await J(base + '/api/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lang: lang, code: code, approved: true }) });
         if (j.error) return { ok: false, out: j.error };
         return { ok: !!j.ok, out: trunc((j.stdout || '') + (j.stderr ? '\n[stderr]\n' + j.stderr : '') + (j.timeout ? '\n(اتقتل بعد ١٠ ثواني)' : ''), 1200) || '(مفيش مخرجات)' };
       }

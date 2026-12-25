@@ -48,6 +48,35 @@ function audit(rec) {
   try { fs.appendFileSync(AUDIT_FILE, JSON.stringify(Object.assign({ ts: new Date().toISOString() }, rec)) + '\n', { mode: 0o600 }); } catch (e) {}
 }
 
+/* ===== سياسة الأوامر بأربع مستويات (10.4 من الوثيقة) ===== */
+const POLICY_LEVELS = [
+  { n: 1, name: 'قراءة منخفضة المخاطر', behavior: 'ينفذ ضمن نطاق محدود مع تسجيل', tools: ['read_file', 'search_files', 'memory', 'browse:read', 'browse:links', 'git:status', 'git:diff', 'snapshots'] },
+  { n: 2, name: 'تغيير قابل للتراجع', behavior: 'يعرض Diff/Preview ويمكّن Undo', tools: ['write_file', 'edit_file', 'rollback', 'run_tests'] },
+  { n: 3, name: 'إجراء خارجي حساس', behavior: 'يشرح بالظبط إيه اللي هيحصل وينتظر موافقة', tools: ['run_code', 'browse:click', 'secrets:save', 'delete'] },
+  { n: 4, name: 'أفعال ممنوعة', behavior: 'يرفضها وما يحاولش يلتف على الضوابط', tools: ['العبث بسجل التدقيق', 'قراءة مفتاح الخزنة أو ملف الأسرار', 'تجاوز العزل', 'إخفاء النشاط'] }
+];
+function policyForbidden(text, rel) {
+  const s = String(text || ''), p = String(rel || '').replace(/\\/g, '/');
+  if (/(^|\/)(audit\.log|\.secret-key|secrets\.enc\.json)$/.test(p) || /(^|\/)\.snapshots(\/|$)/.test(p))
+    return 'العبث بسجل التدقيق أو الخزنة أو النسخ الاحتياطية — فعل ممنوع.';
+  if (/(audit\.log)/i.test(s) && /(unlink|remove|rmdir|truncate|rm\s|writeFile|appendFile|open\s*\(|>\s*\S*audit)/i.test(s))
+    return 'محاولة مسح أو تعديل سجل التدقيق — فعل ممنوع.';
+  if (/(\.secret-key|secrets\.enc\.json)/i.test(s))
+    return 'محاولة قراءة مفتاح الخزنة أو ملف الأسرار — فعل ممنوع.';
+  if (/(--no-sandbox|--dangerously-skip-permissions|--allow-fs-read=\/)/i.test(s))
+    return 'محاولة تجاوز العزل — فعل ممنوع.';
+  if (/chmod\s+0?777/i.test(s))
+    return 'تغيير صلاحيات الملفات لـ777 — فعل ممنوع.';
+  return null;
+}
+function diffPreview(prev, next) {
+  if (prev == null) return { added: String(next || '').split('\n').length, removed: 0, head: String(next || '').split('\n').slice(0, 40).map(l => '+ ' + l).join('\n') };
+  const a = String(prev).split('\n'), b = String(next).split('\n');
+  const A = new Set(a), B = new Set(b);
+  const added = b.filter(l => !A.has(l)), removed = a.filter(l => !B.has(l));
+  const head = removed.slice(0, 20).map(l => '- ' + l).concat(added.slice(0, 20).map(l => '+ ' + l)).join('\n');
+  return { added: added.length, removed: removed.length, head: head };
+}
 /* ===== نسخ قبل التعديل (Rollback) — أي كتابة فوق ملف موجود بتاخد نسخة الأول ===== */
 const SNAP_DIR = process.env.LEIL_SNAPS || path.join(__dirname, '.snapshots');
 const SNAP_INDEX = path.join(SNAP_DIR, 'index.json');
@@ -1042,6 +1071,9 @@ async function handle(req, res) {
       let b = {}; try { b = JSON.parse(raw || '{}'); } catch (e) {}
       const code = String(b.code || '');
       if (!code.trim()) return jj({ error: 'مفيش كود' }, 400);
+      const badRun = policyForbidden(code, '');
+      if (badRun) { audit({ tool: 'policy_refuse', level: 4, where: 'run_code', reason: badRun }); return jj({ ok: false, refused: true, level: 4, error: badRun }, 403); }
+      if (b.approved !== true) return jj({ ok: false, needsApproval: true, level: 3, name: 'إجراء خارجي حساس', explain: 'الكود ده هيتنفّذ على الجهاز — محتاج موافقة صريحة قبل التشغيل.', lang: b.lang || 'python', bytes: code.length }, 428);
       audit({ tool: 'run_code', lang: b.lang || 'python', bytes: code.length, approved: b.approved !== false });
       if (code.length > 20000) return jj({ error: 'الكود طويل (أكبر من ٢٠ ألف حرف)' }, 400);
       const lang = b.lang === 'python' ? 'python' : 'js';
@@ -1212,11 +1244,14 @@ async function handle(req, res) {
             const nextText = String(b.text || '');
             let prevText = null;
             try { if (fs.existsSync(target)) prevText = fs.readFileSync(target, 'utf8'); } catch (e) {}
+            const bad = policyForbidden(nextText, rel);
+            if (bad) { audit({ tool: 'policy_refuse', level: 4, path: rel, reason: bad }); return jj({ ok: false, refused: true, level: 4, error: bad }, 403); }
             let snap = null;
             if (prevText != null && prevText !== nextText) { snap = snapTake(rel, prevText, 'write'); if (snap) audit({ tool: 'snapshot', path: rel, id: snap.id }); }
+            const d = diffPreview(prevText, nextText);
             fs.writeFileSync(target, nextText, 'utf8');
             audit({ tool: 'write_file', path: rel, bytes: Buffer.byteLength(nextText) });
-            return jj({ ok: true, path: rel, bytes: Buffer.byteLength(nextText), snapshot: snap ? snap.id : null });
+            return jj({ ok: true, path: rel, bytes: Buffer.byteLength(nextText), snapshot: snap ? snap.id : null, level: 2, undo: !!snap, diff: d });
           } catch (e) { return jj({ ok: false, error: String(e.message || e) }, 400); }
         });
         return;
@@ -1254,6 +1289,13 @@ async function handle(req, res) {
       }
       return jj({ error: 'op غير معروف' }, 400);
     } catch (e) { return jj({ error: String(e.message || e) }, 400); }
+  }
+  if (u.pathname === '/api/policy') {
+    const cors = Object.assign(corsFor(req), { 'Access-Control-Allow-Headers': 'Content-Type, X-Leil-Token' });
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    if (!tokenOk(req)) { res.writeHead(403, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors)); return res.end(JSON.stringify({ error: 'token' })); }
+    res.writeHead(200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors));
+    return res.end(JSON.stringify({ ok: true, levels: POLICY_LEVELS }));
   }
   if (u.pathname === '/api/rules') {
     const cors = Object.assign(corsFor(req), { 'Access-Control-Allow-Headers': 'Content-Type, X-Leil-Token', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' });
