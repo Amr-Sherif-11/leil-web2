@@ -345,6 +345,8 @@ window.LeilAgent = (function () {
     }
 
     /* ٤) التصحيح — بس لو فيه خطأ حقيقي، وبعد فحص إن التصحيح مش أسوأ من المسودة */
+    const stripToolLines = function (x) { return String(x || '').split('\n').filter(function (ln) { return !/^\s*(?:TOOL|أداة|الاداة|الأداة)\s*[:：]/i.test(ln); }).join('\n').replace(/\n{3,}/g, '\n\n').trim(); };
+    draft = stripToolLines(draft);
     let final = draft;
     let fixed = false;
     const errLines = critique.split('\n').filter(function (l) { return /خطأ\s*:/.test(l); }).map(function (l) { return l.replace(/^\s*[-•*]?\s*/, '').trim(); });
