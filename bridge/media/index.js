@@ -164,14 +164,6 @@ function ttsModelDir(id) {
   const c = CATALOG[id] || CATALOG.tts_kareem;
   return path.join(MODELS, c.dir);
 }
-/* بيانات espeak الكاملة محتاجة phondata + phontab + phonindex — حزم الموديلات ستنزل ناقصة */
-function espeakComplete(d) {
-  return !!d && has(path.join(d, 'phondata')) && has(path.join(d, 'phontab')) && has(path.join(d, 'phonindex'));
-}
-function sharedEspeak() {
-  const shared = path.join(MODELS, 'espeak-ng-data');
-  return espeakComplete(shared) ? shared : null;
-}
 function findTtsFiles(dir) {
   let names = [];
   try { names = fs.readdirSync(dir); } catch (e) { return null; }
@@ -180,7 +172,9 @@ function findTtsFiles(dir) {
   const tok = names.find((n) => n === 'tokens.txt');
   const voices = names.find((n) => n === 'voices.bin');
   const own = path.join(dir, 'espeak-ng-data');
-  const espeak = espeakComplete(own) ? own : (sharedEspeak() || (has(own) ? own : null));
+  const complete = (d) => has(path.join(d, 'phondata')) && has(path.join(d, 'phontab')) && has(path.join(d, 'phonindex'));
+  const shared = path.join(MODELS, 'espeak-ng-data');
+  const espeak = complete(own) ? own : (complete(shared) ? shared : (has(own) ? own : null));
   return { onnx: path.join(dir, onnx), tokens: tok ? path.join(dir, tok) : null, voices: voices ? path.join(dir, voices) : null, espeak };
 }
 
@@ -260,19 +254,73 @@ async function image(prompt, opts) {
   opts = opts || {};
   const bin = path.join(MODELS, 'sd', process.platform === 'win32' ? 'sd.exe' : 'sd-cli');
   const model = path.join(MODELS, 'sd_turbo_q4_0.gguf');
-  if (!has(bin)) return { ok: false, error: 'محرك الصور مش متحمّل' };
-  if (!has(model)) return { ok: false, error: 'موديل SD-Turbo مش متحمّل' };
-  const w = Math.max(256, Math.min(768, Number(opts.width) || 512));
-  const h = Math.max(256, Math.min(768, Number(opts.height) || 512));
+  if (!has(bin)) return { ok: false, error: 'محرك الصور مش متسطّب. شغّل setup.js (بينزّل البيناري الرسمي، مش محتاج ترجمة على ويندوز).' };
+  if (!has(model)) {
+    // تحميل تلقائي أول مرة (١.٨ جيجا)
+    const dl = dlState.sd_turbo;
+    if (!dl || (!dl.running && !dl.done)) download('sd_turbo');
+    return { ok: false, downloading: true, error: 'موديل SD-Turbo بيتنزّل أول مرة (١.٨ جيجا) — جرّب تاني بعد ما يخلص' };
+  }
+  const w = Math.max(256, Math.min(1024, Number(opts.width) || 512));
+  const h = Math.max(256, Math.min(1024, Number(opts.height) || 512));
   const outFile = path.join(OUT, 'img-' + stamp() + '-' + crypto.randomBytes(3).toString('hex') + '.png');
   const args = ['-m', model, '-p', String(prompt || ''), '-o', outFile,
-    '--steps', String(Math.max(1, Math.min(8, Number(opts.steps) || 1))), '--cfg-scale', String(opts.cfg || 1),
+    '--steps', String(Math.max(1, Math.min(8, Number(opts.steps) || 1))),
+    '--cfg-scale', String(opts.cfg != null ? opts.cfg : 1.0),
+    '--sampling-method', String(opts.sampler || 'euler_a'),
     '-W', String(w), '-H', String(h), '-t', String(threads())];
   if (opts.negative) args.push('-n', String(opts.negative));
   if (opts.seed != null) args.push('-s', String(opts.seed));
-  const r = await run(bin, args, { timeout: 600000, cwd: path.join(MODELS, 'sd') });
-  if (!r.ok || !has(outFile)) return { ok: false, error: 'فشل توليد الصورة: ' + (r.err || '').split('\n').slice(-2).join(' ').slice(0, 300) };
-  return { ok: true, file: outFile, ms: r.ms, width: w, height: h };
+  const r = await run(bin, args, { timeout: 900000, cwd: path.join(MODELS, 'sd') });
+  if (!r.ok || !has(outFile)) {
+    const tail = ((r.err || '') + (r.out || '')).split('\n').filter((l) => l.trim() && !/^\s*\|/.test(l)).slice(-3).join(' ');
+    return { ok: false, error: 'فشل توليد الصورة: ' + tail.slice(0, 300) };
+  }
+  return { ok: true, file: outFile, ms: r.ms, width: w, height: h, steps: Number(opts.steps) || 1, sampler: opts.sampler || 'euler_a' };
+}
+
+/* نص → صور → مونتاج: مسار الإنتاج الكامل. لو محرك الصور مش موجود بنرفض بوضوح (مفيش كروت). */
+async function produce(op) {
+  op = op || {};
+  const text = String(op.text || '').trim();
+  if (!text) return { ok: false, error: 'محتاج نص' };
+  const bin = path.join(MODELS, 'sd', process.platform === 'win32' ? 'sd.exe' : 'sd-cli');
+  if (!has(bin) || !has(path.join(MODELS, 'sd_turbo_q4_0.gguf'))) {
+    return { ok: false, error: 'محرك الصور مش جاهز — مش هعمل كروت. نزّل المحرك والموديل من تبويب «تنزيل» الأول.' };
+  }
+  const size = Number(op.size) || 512;
+  // الصوت: XTTS/F5 لو متسطّبين، وإلا sherpa
+  let voiceFile = op.audio || null;
+  if (!voiceFile) {
+    const t = await tts(text, { engine: op.engine });
+    if (!t.ok) return { ok: false, error: 'الصوت فشل: ' + t.error };
+    voiceFile = t.file;
+  }
+  const prompts = (op.prompts && op.prompts.length) ? op.prompts : splitIntoShots(text, Number(op.shots) || 4);
+  const shots = [];
+  for (const pr of prompts) {
+    const im = await image(pr, { width: size, height: size, steps: op.steps, cfg: op.cfg, sampler: op.sampler, negative: op.negative });
+    if (!im.ok) return { ok: false, error: im.error, partial: shots.length };
+    shots.push({ image: im.file, duration: 4 });
+  }
+  const v = await video({ op: 'slideshow', shots, audio: voiceFile, width: Number(op.width) || 1280, height: Number(op.height) || 720, sfx: true, audioSync: true });
+  if (!v.ok) return { ok: false, error: v.error, shots: shots.length };
+  return Object.assign({}, v, { shots: shots.length, voice: path.basename(voiceFile), images: shots.map((s) => path.basename(s.image)) });
+}
+
+/* تقسيم النص لمشاهد: جمل، ولو قليلة بنقسم بالتساوي */
+function splitIntoShots(text, n) {
+  const sents = String(text).split(/(?<=[.!?؟])\s+/).map((x) => x.trim()).filter(Boolean);
+  const out = [];
+  if (sents.length >= n) {
+    const per = Math.ceil(sents.length / n);
+    for (let i = 0; i < sents.length; i += per) out.push(sents.slice(i, i + per).join(' '));
+    return out.slice(0, n);
+  }
+  const words = String(text).split(/\s+/);
+  const per = Math.ceil(words.length / n);
+  for (let i = 0; i < n; i++) out.push(words.slice(i * per, (i + 1) * per).join(' '));
+  return out.filter(Boolean);
 }
 
 /* ---------- مونتاج ---------- */
@@ -574,6 +622,13 @@ function handle(req, res, u, ctx) {
     });
     return true;
   }
+  if (p === '/api/media/produce' && req.method === 'POST') {
+    readBody(req, 1 << 20).then(async (b) => {
+      const r = await produce(b || {});
+      json(res, r.ok ? 200 : 500, r.ok ? Object.assign({}, r, { url: '/api/media/file?name=' + encodeURIComponent(path.basename(r.file)) }) : r, cors);
+    });
+    return true;
+  }
   if (p === '/api/media/image' && req.method === 'POST') {
     readBody(req, 1 << 20).then(async (b) => {
       const r = await image(b && b.prompt, b || {});
@@ -592,4 +647,4 @@ function handle(req, res, u, ctx) {
   return true;
 }
 
-module.exports = { handle, status, tts, asr, image, video, download, CATALOG };
+module.exports = { handle, status, tts, asr, image, video, produce, download, CATALOG };

@@ -1,0 +1,17 @@
+# إعدادات ليل — الأولوية: متغيرات البيئة > الملف ده > الافتراضي
+server:
+  port: 8787
+  token_required: true
+engine:
+  autostart: false
+  ctx: 2048
+models:
+  dir: ""            # فاضي = bridge/models أو models/ جانب التطبيق
+budget: auto         # auto | full — ميزانية الرام لاختيار الموديل
+browse:
+  allow_private: true # العناوين المحلية مسموحة بقرار المالك
+  require_confirm_from_page: true
+eval:
+  baseline_required: false
+sandbox:
+  enabled: true

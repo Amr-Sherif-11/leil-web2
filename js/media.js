@@ -72,7 +72,7 @@
       <label class="media-lbl">الوصف (إنجليزي — الموديل مايفهمش عربي)</label>
       <input id="m-img-prompt" placeholder="a lighthouse on a stormy coast at night, cinematic">
       <div class="media-row">
-        <select id="m-img-size"><option value="512">512×512</option><option value="640">640×640</option><option value="768">768×768 (أبطأ)</option></select>
+        <select id="m-img-size"><option value="512" selected>512×512 (الافتراضي)</option><option value="640">640×640</option><option value="768">768×768 (أعلى وأبطأ)</option></select>
         <button class="media-btn" id="m-img-go">ارسم</button>
       </div>
       <div id="m-img-out" class="media-out">${state.out.image || ''}</div>`;
@@ -85,6 +85,13 @@
       <label class="media-lbl">الصوت (اختياري)</label>
       <input type="file" id="m-vid-audio" accept="audio/*">
       <div class="media-row"><button class="media-btn" id="m-vid-go">اعمل الفيديو</button></div>
+      <div class="media-sep">أو: من نص لفيديو كامل (صور من الموديل + تعليق + مونتاج)</div>
+      <textarea id="m-prod-text" rows="3" placeholder="اكتب نص التعليق…">في الليل، لما البحر يهدى، بيبان النور من بعيد.</textarea>
+      <div class="media-row">
+        <select id="m-prod-size"><option value="512" selected>صور 512</option><option value="768">صور 768</option></select>
+        <button class="media-btn" id="m-prod-go">انتج الفيديو</button>
+      </div>
+      <div id="m-prod-out" class="media-out"></div>
       <div id="m-vid-out" class="media-out">${state.out.video || ''}</div>`;
     }
     const rows = Object.entries(s.models || {}).map(([id, m]) => `
@@ -193,6 +200,20 @@
     if (imgs) imgs.onchange = () => {
       const list = document.getElementById('m-vid-list');
       list.innerHTML = Array.from(imgs.files).map((f, i) => `<div class="media-shot"><span>${esc(f.name)}</span><input type="number" min="1" max="30" value="3" data-dur="${i}"> ث</div>`).join('');
+    };
+    const prodGo = document.getElementById('m-prod-go');
+    if (prodGo) prodGo.onclick = async () => {
+      const text = (document.getElementById('m-prod-text').value || '').trim();
+      const size = Number(document.getElementById('m-prod-size').value) || 512;
+      const out = document.getElementById('m-prod-out');
+      if (!text) { out.innerHTML = '<div class="media-sub err">اكتب نص الأول</div>'; return; }
+      out.innerHTML = '<span class="media-sub">بيولّد الصور والتعليق والمونتاج… (دقايق على جهاز ضعيف)</span>';
+      try {
+        const r = await api('/api/media/produce', { text, size, shots: 3 });
+        if (!r.ok) throw new Error(r.error || 'فشل');
+        out.innerHTML = `<video controls class="media-vid" src="${fileUrl(r.url)}"></video>
+          <div class="media-sub">${r.shots} مشهد · صوت: ${esc(r.voice)} · ${(r.ms / 1000).toFixed(0)} ث</div>`;
+      } catch (e) { out.innerHTML = `<div class="media-sub err">${esc(e.message)}</div>`; }
     };
     const vidGo = document.getElementById('m-vid-go');
     if (vidGo) vidGo.onclick = async () => {

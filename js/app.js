@@ -1302,7 +1302,7 @@
   function shortPrompt() {
     const n = S.userName || 'عمرو';
     if (S.genStyle === 'msa') return 'أنت «ليل»، المساعد الشخصي لـ' + n + '. أجب بالعربية الفصحى البسيطة في جمل قصيرة ومفيدة، بلا مقدمات ولا اعتذار. إن لم تكن تعرف فقل: لا أعرف.';
-    return 'انت «ليل»، مساعد ' + n + '. ارد بالعامية المصرية، سطر أو اتنين، مفيش مقدمات ومفيش إنجليزي. نفّذ أي طلب كتابة أو تلخيص على طول. لو طلب ترجمة لإنجليزي رد بالإنجليزي بس. للحقائق اللي مش متأكد منها قول «مش عارف» وبس. لو السؤال عن حاجة مش موجودة في الواقع قول «مش عارف» وماتألفش.';
+    return 'انت «ليل»، مساعد ' + n + '. ارد بالعامية المصرية، سطر أو اتنين، مفيش مقدمات ومفيش إنجليزي. نفّذ أي طلب كتابة أو تلخيص على طول. لو طلب ترجمة لإنجليزي رد بالإنجليزي بس. للحقائق اللي مش متأكد منها قول «مش عارف» وبس. لو السؤال عن حاجة مش موجودة في الواقع قول «مش عارف» وماتألفش. لو طلب كود، اكتب الكود كامل جوه بلوك ``` من غير شرح. لو سأل عن أمر أو كوماند، اكتب الأمر نفسه في سطر. لو سألك عن اسمه، قول «انت ' + n + '»، وانت اسمك «ليل».';
   }
   /* برومبت المحرك المحلي: الشخصية + اللي عارفه عنه + المهارات المفعّلة + تعليماته الدائمة */
   function localSystemPrompt() {
@@ -1459,7 +1459,7 @@
   }
   /* ---------- تصدير بيانات التدريب (JSONL بصيغة chat) ---------- */
   function buildTrainingRows() {
-    const sys = 'انت «ليل»، مساعد عمرو الشخصي. بتتكلم بالعامية المصرية، ردودك قصيرة ومباشرة.';
+    const sys = 'انت «ليل»، مساعد عمرو الشخصي. بتتكلم بالعامية المصرية، ردودك قصيرة ومباشرة. لو طلب كود، اكتب الكود كامل جوه بلوك ``` من غير شرح. لو سألك عن اسمه، قول «انت عمرو»، وانت اسمك «ليل». لو مش متأكد من حقيقة قول «مش عارف» وماتألفش.';
     const out = [];
     (chats || []).forEach(c => {
       const msgs = (c.msgs || []).filter(m => m && m.content && (m.role === 'user' || m.role === 'assistant'));
@@ -2214,11 +2214,19 @@
     c.msgs.push({ role:'user', content:text, files:fileMeta.length ? fileMeta : null, thumbs:thumbs.length ? thumbs : null, ts:Date.now() }); c.ts = Date.now();
     input.value = ''; autosize(); saveChats(); indexMemory(text, 'chat', c.id); saveMem(); render();
     try { await ensureSummary(c); } catch (e) {}
+    /* محرك الكمبيوتر متاح بس مش محمّل؟ نشغّله الأول بدل ما الرسالة تفشل */
+    if (NATIVE.available && !NATIVE.ready && !cloudFirst()) {
+      try {
+        toast('بشغّل المحرك المحلي…');
+        await fetch(bridgeBase() + '/api/llm?start', { signal: (AbortSignal.timeout ? AbortSignal.timeout(120000) : undefined) });
+        for (let i = 0; i < 30 && !NATIVE.ready; i++) { await probeNative(); if (!NATIVE.ready) await new Promise(r => setTimeout(r, 1000)); }
+      } catch (e) {}
+    }
     if (S.sovereign && !anyLocal() && S.fullAccess) {
       /* وصول كامل: مش بنقف قدامه — بنكمّل على السحابة ونقول إن ده اللي حصل */
       S.cloudOn = true; saveSettings(); logLimit('السحابة', 'مقفول', 'مفتوح (وصول كامل)');
       toast('وصول كامل: بستخدم السحابة');
-    } else if (S.sovereign && !anyLocal()) {
+    } else if (S.sovereign && !anyLocal() && !NATIVE.ready) {
       c.msgs.push({ role:'assistant', provider:'محلي', route:'سيادي',
         content:'**الموديل المحلي مش محمّل على جهازك لسه.**\n\nالوضع السيادي شغال — مفيش أي طلب بيطلع بره الجهاز، فمش هبعت رسالتك لحد.\n\nقدامك حلين:\n\n**١. نزّل موديل صغير (مرة واحدة):** الإعدادات ← المحرك المحلي ← «أسرع · ~٢٥٠ ميجا» ← نزّل الموديل.\n\n**٢. فعّل السحابة مؤقتاً:** الإعدادات ← «اسمح بالسحابة» — مكتوب جنبها إنها بتبعت كلامك لشركة بره. اقفلها تاني في أي وقت.\n\n' + (isDesktop() ? 'على الكمبيوتر المحلي بينفع للشغل اليومي.' : 'على الموبايل المحلي بطيء — قِسته **٠.٥ كلمة/ثانية** على نواتين، يعني رد قصير ممكن ياخد دقيقة.'), ts:Date.now() });
       saveChats(); render(); return;
@@ -2227,8 +2235,11 @@
     let routeOrder = S.routing === 'manual' ? S.order.slice() : routeFor(routeCat);
     /* لو المسار المحلي بس والموديل مش محمّل — منسيبش الرسالة تفشل: نروح للسحابة ونقول كده */
     if (!routeOrder.length || routeOrder.every(id => id === 'local')) {
-      routeOrder = S.routing === 'manual' ? (S.order || []).filter(id => id !== 'local') : routeFor('general');
-      if (!routeOrder.length) routeOrder = E.PROVIDERS.filter(p => !p.needsKey || (S.providers[p.id] || {}).key).map(p => p.id);
+      /* محرك الكمبيوتر جاهز؟ نفضل محلي ومش نروح للسحابة */
+      if (!NATIVE.ready) {
+        routeOrder = S.routing === 'manual' ? (S.order || []).filter(id => id !== 'local') : routeFor('general');
+        if (!routeOrder.length) routeOrder = E.PROVIDERS.filter(p => !p.needsKey || (S.providers[p.id] || {}).key).map(p => p.id);
+      }
     }
     const localMissed = routeCat === 'offline' && !anyLocal();
     busy = true; $('#btn-send').disabled = true;

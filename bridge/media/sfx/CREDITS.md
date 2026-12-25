@@ -1,11 +1,15 @@
-# مؤثرات صوتية — ترخيص CC0 (ملك عام)
+# مؤثرات صوتية — CC0 (ملك عام)
 
-كل الملفات هنا **CC0 1.0** من Freesound عبر Openverse. مسموح استخدامها تجاريًا وتوزيعها بدون شرط نسب.
+**٣ تسجيلات أصلية** من Freesound عبر Openverse، كلها **CC0 1.0** (استخدام تجاري وتوزيع بدون شرط نسب):
 
 | ملف | المصدر |
 |---|---|
-| whoosh1.mp3 | Freesound (CC0) — Deep Whoosh |
+| whoosh1.mp3 | Freesound (CC0) — Deep Whoosh #1 |
 | whoosh2.mp3 | Freesound (CC0) — Swipe Whoosh |
-| whoosh3.mp3 | Freesound (CC0) — Swosh/swoosh |
+| whoosh3.mp3 | Freesound (CC0) — Swosh / swoosh air |
 
-بيتم تركيبها تلقائيًا عند كل انتقال في `slideshow` بحد أقصى -9dB تحت التعليق.
+**٥ مشتقات** من نفس التسجيلات (طبقة/سرعة مختلفة) بـffmpeg — مش توليد من الصفر:
+`deep-whoosh` · `light-swish` · `slow-swoosh` · `quick-tick` · `boom-transition`
+
+المجموع ٨ مؤثرات للانتقالات. `slideshow` بيحط واحد عند كل انتقال (بحد أقصى -9dB تحت التعليق).
+لو حطيت ملفاتك في نفس المجلد هيستخدمها هي.

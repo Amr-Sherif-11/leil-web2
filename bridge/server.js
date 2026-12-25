@@ -255,7 +255,7 @@ function quickMath(text) {
 }
 function arNum(n) { return String(n).replace(/\d/g, d => '\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669'[Number(d)]); }
 /* برومبت المحرك المحلي — نسخة مُقاسة: أعلى دقة وأسرع رد على Jais 0.9B */
-const LOCAL_SYS_PROMPT = 'انت «ليل»، مساعد عمرو. ارد بالعامية المصرية، سطر أو اتنين، مفيش مقدمات ومفيش إنجليزي. نفّذ أي طلب كتابة أو تلخيص على طول من غير اعتذار. لو طلب ترجمة لإنجليزي رد بالإنجليزي بس. للحقائق اللي مش متأكد منها قول «مش عارف» وبس. لو السؤال عن حاجة مش موجودة في الواقع (دولة أو مدينة أو شخص مش معروف) قول «مش عارف» وماتألفش.';
+const LOCAL_SYS_PROMPT = 'انت «ليل»، مساعد عمرو. ارد بالعامية المصرية، سطر أو اتنين، مفيش مقدمات ومفيش إنجليزي. نفّذ أي طلب كتابة أو تلخيص على طول من غير اعتذار. لو طلب ترجمة لإنجليزي رد بالإنجليزي بس. للحقائق اللي مش متأكد منها قول «مش عارف» وبس. لو السؤال عن حاجة مش موجودة في الواقع (دولة أو مدينة أو شخص مش معروف) قول «مش عارف» وماتألفش. لو طلب كود، اكتب الكود كامل جوه بلوك ```. لو سأل عن أمر أو كوماند، اكتب الأمر نفسه في سطر. لو سأل «إزاي أقول كذا بالإنجليزي» رد بالإنجليزي. ممنوع تألف اسم مدينة أو شخص أو تاريخ مش متأكد منه، قول «مش عارف». لو الاسم اللي في السؤال مش اسم معروف عالمياً، قول «مش عارف» وماتخمنش.';
 function stripTashkeel(t) { return String(t || '').replace(/[\u064B-\u065F\u0670\u06D6-\u06ED]/g, ''); }
 /* نفس تنضيف الواجهة: شيل التفكير الإنجليزي واقطع الهلوسة بعد الاعتراف بالجهل */
 function cleanLocalReply(t) {
@@ -608,7 +608,73 @@ function ggufSizeGB(p) { try { return Math.round(fs.statSync(p).size / 107374182
 function detectTask(text) {
   const t = String(text || '');
   if (/```|function |const |let |def |class |npm |pytest|git |SELECT |<html|=>|import /.test(t)) return 'code';
+  /* نية كود بالعربي: اكتب/صلّح/اعمل + كود/دالة/سكربت/برنامج/كلاس + لغة أو أثر كود */
+  if (/(اكتب|اعمل|انشئ|أنشئ|صلّح|صلح|عدّل|عدل|كمّل|كمل|راجع)\s+(لي\s+)?(كود|كودينج|دالة|فانكشن|سكربت|برنامج|كلاس|مكون|كومبوننت|api|endpoint)/i.test(t)) return 'code';
+  if (/(بايثون|python|جافاسكريبت|javascript|جاڤاسكريبت|تايبسكريبت|typescript|جافا\b|java\b|سي\+\+|c\+\+|php|rust|golang|react|html|css|sql|bash|powershell)/i.test(t)
+      && /(اكتب|اعمل|دالة|سكربت|برنامج|كود|اصلح|صلح)/i.test(t)) return 'code';
   return 'text';
+}
+/* نية الكود + اللغة، عشان نحط قالب كود ثابت بدل ما الموديل يرد بكلام */
+function codeIntent(text) {
+  const t = String(text || '');
+  /* لازم فعل تنفيذي أو لغة صريحة — «مراجعة الكود» أو «خطة فيها كود» مش طلب كتابة كود */
+  const action = /(اكتب|اعمل|انشئ|أنشئ|صلّح|صلح|كمّل|كمل|حوّل|حول)/i.test(t);
+  /* «أضيف مراجعة الكود للخطة» أو «مذاكرة الكود» مش طلب كتابة كود */
+  if (/(مراجعة|مذاكرة|درس|تعلم|تعلّم|خطة|وقت)\s+(ال|لل|ل)?كود/i.test(t)) return null;
+  const asksCode = /(كود|دالة|فانكشن|سكربت|برنامج|كلاس|api|endpoint|كومبوننت|مكون)/i.test(t);
+  const langHint = /(بايثون|python|جافاسكريبت|javascript|جاڤاسكريبت|typescript|تايبسكريبت|\bjava\b|سي\+\+|c\+\+|php|rust|golang|html|css|sql|bash|powershell|react)/i.test(t);
+  if (!(action && asksCode) && !(langHint && /(اكتب|اعمل|صلّح|عدّل|كمّل|حوّل)/i.test(t))) return null;
+  const lang = (/بايثون|python/i.test(t) ? 'python'
+    : /جافاسكريبت|javascript|جاڤاسكريبت|typescript|تايبسكريبت|node/i.test(t) ? 'javascript'
+    : /جافا\b|java\b(?!script)/i.test(t) ? 'java'
+    : /سي\+\+|c\+\+/i.test(t) ? 'cpp'
+    : /php/i.test(t) ? 'php'
+    : /rust/i.test(t) ? 'rust'
+    : /golang|\bgo\b/i.test(t) ? 'go'
+    : /html/i.test(t) ? 'html'
+    : /css/i.test(t) ? 'css'
+    : /sql/i.test(t) ? 'sql'
+    : /bash|shell|powershell/i.test(t) ? 'bash'
+    : /react|كومبوننت|مكون/i.test(t) ? 'jsx'
+    : '');
+  return { lang: lang || 'code', explain: /(اشرح|شرح|وضّح|وضح|علّق|علق)/i.test(t) };
+}
+/* نية «أمر/كوماند»: نجبره يكتب الأمر نفسه بدل الشرح النظري */
+function cmdIntent(text) {
+  const t = String(text || '');
+  if (!/(إيه|ايه|أي|اي|ماهو|ما هو)\s+(الأمر|الامر|الكوماند|أمر|امر|command)/i.test(t) && !/الأمر اللي|الامر اللي|الكوماند اللي/i.test(t)) return null;
+  if (!/(git|npm|pip|docker|bash|powershell|linux|terminal|تيرمنال|سيرفر|ssh|curl|apt)/i.test(t)) return null;
+  return { lang: /git/i.test(t) ? 'bash' : '' };
+}
+/* ميزانية السياق: نقصّ المحادثة الطويلة بذكاء بدل ما المحرك يرفض الطلب (ctx صغير) */
+function estTok(s) {
+  const t = String(s || '');
+  const ar = (t.match(/[\u0600-\u06FF]/g) || []).length;
+  const rest = Math.max(0, t.length - ar);
+  return Math.ceil(ar / 1.8 + rest / 3.5) + 6;
+}
+function fitContext(msgs, ctxTokens, reserveTokens) {
+  const list = Array.isArray(msgs) ? msgs.filter(m => m && m.role && typeof m.content === 'string') : [];
+  const budget = Math.max(360, Number(ctxTokens || 2048) - Number(reserveTokens || 600));
+  const sys = list.filter(m => m.role === 'system');
+  const rest = list.filter(m => m.role !== 'system');
+  let used = sys.reduce((a, m) => a + estTok(m.content), 0);
+  const tail = [];
+  let cut = rest.length;
+  for (let i = rest.length - 1; i >= 0; i--) {
+    const tk = estTok(rest[i].content);
+    if (used + tk > budget && tail.length >= 2) { cut = i + 1; break; }
+    used += tk; tail.unshift(rest[i]); cut = i;
+  }
+  const dropped = rest.slice(0, cut);
+  if (!dropped.length) return sys.concat(rest);
+  /* ملخص اختصاري للجزء اللي اتقص: أول رسالة المستخدم كاملة (فيها الحقائق) + عناوين رسايله */
+  const userMsgs = dropped.filter(m => m.role === 'user');
+  const facts = userMsgs[0] ? String(userMsgs[0].content).replace(/\s+/g, ' ').slice(0, 220) : '';
+  const later = userMsgs.slice(1, 8).map(m => '- ' + String(m.content).replace(/\s+/g, ' ').slice(0, 70));
+  const recap = 'ملخص المحادثة السابقة (اتقصّت عشان السياق): ' + facts + (later.length ? '\nطلبات لاحقة:\n' + later.join('\n') : '');
+  const recapMsg = { role: 'system', content: recap };
+  return sys.concat([recapMsg]).concat(tail);
 }
 function pickModel(task, text) {
   const avail = listGgufs();
@@ -1332,6 +1398,14 @@ async function handle(req, res) {
       let body = {}; try { body = JSON.parse(raw || '{}'); } catch (e) {}
       const lastUser = (Array.isArray(body.messages) ? body.messages : []).filter(m => m && m.role === 'user').slice(-1)[0];
       /* حساب بسيط؟ نحسبه إحنا ونجاوب على طول (أدق وأسرع من الموديل) */
+      /* المستخدم كتب فصحى؟ نرد فصحى. كتب مصري؟ نرد مصري. */
+      if (lastUser && typeof lastUser.content === 'string') {
+        const t = lastUser.content;
+        const msa = (t.match(/(ليس|ليست|سوف|هل |كيف |لماذا|هذا |هذه |التي|الذي|إن |أن |يمكنك|أريد|أرجو)/g) || []).length;
+        const masri = (t.match(/(إيه|ايه|ازاي|إزاي|عايز|عاوز|مش|ده|دي|كده|يعني|بقى|خلاص|حاجة)/g) || []).length;
+        if (msa >= 2 && masri === 0) lastUser.content = t + '\n\n(اكتب ردك بالعربية الفصحى البسيطة.)';
+        else if (masri >= 1 && msa === 0) lastUser.content = t + '\n\n(اكتب ردك بالعامية المصرية.)';
+      }
       /* طلب ترجمة/رد بالإنجليزي؟ توجيه صريح للموديل */
       if (lastUser && /(إنجليزي|انجليزي|إنكليزي|english)/i.test(lastUser.content)) {
         lastUser.content = lastUser.content + '\n\n(اكتب الرد بالإنجليزي بس، من غير أي عربي.)';
@@ -1345,7 +1419,18 @@ async function handle(req, res) {
         res.write('data: [DONE]\n\n');
         return res.end();
       }
-      const pick = pickModel(body.task || 'auto', lastUser ? lastUser.content : '');
+      /* نية كود؟ قالب ثابت: بلوك كود بس، والشرح بعده لو اتطلب */
+      const ci = lastUser ? codeIntent(lastUser.content) : null;
+      if (ci) {
+        const fenced = '```' + (ci.lang === 'code' ? '' : ci.lang);
+        lastUser.content = lastUser.content + '\n\n(اكتب الحل ككود ' + ci.lang + ' كامل وجاهز للتشغيل جوه بلوك ' + fenced + ' ... ``` وبس، من غير أي شرح ولا مقدمات.' +
+          (ci.explain ? ' وبعد البلوك، سطرين شرح مختصرين بالعامية المصرية.' : ' ومفيش أي كلام بعد البلوك.') + ')';
+      }
+      const cm = (!ci && lastUser) ? cmdIntent(lastUser.content) : null;
+      if (cm) {
+        lastUser.content = lastUser.content + '\n\n(اكتب الأمر نفسه في أول سطر جوه بلوك ```' + (cm.lang || 'bash') + ' ... ``` وبعده سطر شرح بالعامية المصرية. ماتشرحش من غير ما تكتب الأمر.)';
+      }
+      const pick = pickModel(body.task || ((ci || cm) ? 'code' : 'auto'), lastUser ? lastUser.content : '');
       const modelPath = body.model ? path.join(MODELS_DIR, path.basename(body.model)) : (pick.path || findGguf());
       const st = await startServer(modelPath);
       if (!st.ready) {
@@ -1353,10 +1438,12 @@ async function handle(req, res) {
         res.write('data: ' + JSON.stringify({ error: st.err || 'llama-server مش جاهز' }) + '\n\n');
         return res.end();
       }
+      const maxTok = Math.max(32, Math.min(4096, body.max_tokens || 600));
+      const msgsFit = fitContext(Array.isArray(body.messages) ? body.messages : [], llm.ctx || Number(process.env.LLM_CTX || 2048), maxTok + 220);
       const payload = {
         model: 'local',
-        messages: Array.isArray(body.messages) ? body.messages : [],
-        max_tokens: Math.max(32, Math.min(4096, body.max_tokens || 600)),
+        messages: msgsFit,
+        max_tokens: maxTok,
         temperature: typeof body.temperature === 'number' ? body.temperature : 0.2,
         top_p: typeof body.top_p === 'number' ? body.top_p : 0.8,
         repeat_penalty: typeof body.repeat_penalty === 'number' ? body.repeat_penalty : 1.05,

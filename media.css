@@ -43,3 +43,4 @@
 .media-shot input { width: 64px; padding: 6px 8px; border-radius: 8px; border: 1px solid rgba(127,127,127,.3); background: rgba(127,127,127,.08); color: inherit; }
 @media (prefers-color-scheme: dark) { .media-tabs button.on { background: rgba(140,110,255,.22); } }
 .media-log { font-size: 11px; line-height: 1.5; max-height: 160px; overflow: auto; background: rgba(127,127,127,.1); border-radius: 10px; padding: 8px 10px; direction: ltr; text-align: left; }
+.media-sep { font-size: 12px; opacity: .6; margin: 14px 0 4px; border-top: 1px solid rgba(127,127,127,.2); padding-top: 10px; }
