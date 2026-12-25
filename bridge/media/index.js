@@ -113,7 +113,7 @@ function run(cmd, args, opts) {
   });
 }
 const ffmpeg = () => process.env.FFMPEG_PATH || exe('ffmpeg');
-const ffprobe = () => process.env.FFPROBE_PATH || exe('ffprobe');
+const ffprobe = () => process.env.FFPROBE_PATH || (process.env.FFMPEG_PATH ? path.join(path.dirname(process.env.FFMPEG_PATH), 'ffprobe') : exe('ffprobe'));
 
 function json(res, code, obj, cors) {
   const body = Buffer.from(JSON.stringify(obj), 'utf8');
@@ -164,7 +164,7 @@ function ttsModelDir(id) {
   const c = CATALOG[id] || CATALOG.tts_kareem;
   return path.join(MODELS, c.dir);
 }
-/* بيانات espeak الكاملة محتاجة phondata + phontab + phonindex — حزم الموديلات ساعات بتنزل ناقصة */
+/* بيانات espeak الكاملة محتاجة phondata + phontab + phonindex — حزم الموديلات ستنزل ناقصة */
 function espeakComplete(d) {
   return !!d && has(path.join(d, 'phondata')) && has(path.join(d, 'phontab')) && has(path.join(d, 'phonindex'));
 }
@@ -317,8 +317,7 @@ async function video(op) {
     return r.ok ? { ok: true, file: out, ms: r.ms } : { ok: false, error: r.err.slice(-300) };
   }
   if (kind === 'slideshow') {
-    // صور + صوت → فيديو، بحركة كين برنز على كل صورة
-    // الصور ممكن تيجي مسار (image) أو dataUrl من المتصفح
+    // صور + صوت → فيديو: كين برنز + انتقالات crossfade حقيقية + مؤثرات من مكتبة CC0
     const toFile = (v, ext) => {
       if (!v) return null;
       const m = /^data:[^;]+;base64,(.*)$/.exec(String(v));
@@ -328,32 +327,103 @@ async function video(op) {
       return p;
     };
     const shots = (op.shots || []).map((s) => s && ({ image: toFile(s.image || s.dataUrl, '.png'), duration: s.duration, zoom: s.zoom })).filter((s) => s && s.image);
-    if (op.audio && /^data:/.test(String(op.audio))) op.audio = toFile(op.audio, '.wav');
     if (!shots.length) return { ok: false, error: 'محتاج صورة واحدة على الأقل' };
+    let audio = op.audio ? toFile(op.audio, '.wav') : null;
     const W = Number(op.width) || 1280, H = Number(op.height) || 720, FPS = Number(op.fps) || 25;
+    const XF = Math.max(0, Math.min(1.5, op.transition === false ? 0 : (Number(op.transition) || 0.45)));
+
+    // مزامنة مع الصوت: نقيس طول التعليق وبنوزّع المدد عليه
+    let audioDur = 0;
+    if (audio) {
+      const pr = await run(ffprobe(), ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', audio], { timeout: 30000 });
+      audioDur = Number((pr.out || '').trim()) || 0;
+    }
+    let durs = shots.map((s) => Math.max(0.5, Number(s.duration) || 3));
+    if (audioDur > 0 && op.audioSync !== false) {
+      const overlap = XF * (shots.length - 1);
+      const target = audioDur + 0.2 + overlap;
+      const sum = durs.reduce((a, b) => a + b, 0);
+      durs = durs.map((d) => Math.max(0.6, d * target / sum));
+    }
+
     const clips = [];
     for (let i = 0; i < shots.length; i++) {
       const c = path.join(OUT, 'clip-' + stamp() + '-' + i + '.mp4');
-      const d = Math.max(0.5, Number(shots[i].duration) || 3);
+      const d = durs[i];
       const zoom = shots[i].zoom === false ? '' : `,zoompan=z='min(zoom+0.0005,1.06)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${W}x${H}:fps=${FPS}`;
-      const r = await run(ffmpeg(), ['-y', '-v', 'error', '-loop', '1', '-framerate', String(FPS), '-i', String(shots[i].image), '-t', String(d),
+      const r = await run(ffmpeg(), ['-y', '-v', 'error', '-loop', '1', '-framerate', String(FPS), '-i', String(shots[i].image), '-t', String(d.toFixed(3)),
         '-vf', `scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H}${zoom},format=yuv420p`,
         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', c], { timeout: 300000 });
       if (!r.ok) return { ok: false, error: r.err.slice(-300) };
       clips.push(c);
     }
-    const list = path.join(OUT, 'clips-' + stamp() + '.txt');
-    fs.writeFileSync(list, clips.map((c) => "file '" + path.basename(c) + "'").join('\n'));
-    const silent = path.join(OUT, 'silent-' + stamp() + '.mp4');
-    const rc = await run(ffmpeg(), ['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', silent], { cwd: OUT, timeout: 600000 });
-    if (!rc.ok) return { ok: false, error: rc.err.slice(-300) };
+
     const out = outs();
-    const args = ['-y', '-v', 'error', '-i', silent];
-    if (op.audio) args.push('-i', String(op.audio), '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-shortest');
-    args.push(out);
-    const rm = await run(ffmpeg(), args, { timeout: 600000 });
-    if (!rm.ok) return { ok: false, error: rm.err.slice(-300) };
-    return { ok: true, file: out, ms: rm.ms + rc.ms, shots: clips.length };
+    out.endsWith('.mp4') || (op.ext = '.mp4');
+    const outFile = path.join(OUT, 'vid-' + stamp() + '-' + crypto.randomBytes(3).toString('hex') + '.mp4');
+    let video;
+    if (clips.length > 1 && XF > 0) {
+      // سلسلة xfade بين كل مشهدين
+      const args = [];
+      for (const c of clips) args.push('-i', c);
+      let filt = '';
+      let acc = durs[0];
+      let last = '[0:v]';
+      for (let i = 1; i < clips.length; i++) {
+        const off = (acc - XF).toFixed(3);
+        const tag = '[x' + i + ']';
+        filt += `${last}[${i}:v]xfade=transition=fade:duration=${XF}:offset=${off}${tag};`;
+        last = tag;
+        acc = acc - XF + durs[i];
+      }
+      filt = filt.replace(/;$/, '') + ';' + last + 'format=yuv420p[v]';
+      const r = await run(ffmpeg(), ['-y', '-v', 'error', ...args, '-filter_complex', filt, '-map', '[v]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', outFile], { timeout: 600000 });
+      if (!r.ok) return { ok: false, error: r.err.slice(-300) };
+      video = outFile;
+    } else {
+      const list = path.join(OUT, 'clips-' + stamp() + '.txt');
+      fs.writeFileSync(list, clips.map((c) => "file '" + path.basename(c) + "'").join('\n'));
+      const rc = await run(ffmpeg(), ['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', outFile], { cwd: OUT, timeout: 600000 });
+      if (!rc.ok) return { ok: false, error: rc.err.slice(-300) };
+      video = outFile;
+    }
+
+    // الصوت: تعليق + مؤثرات حقيقية من sfx/ عند كل انتقال
+    const finalOut = path.join(OUT, 'vid-' + stamp() + '-' + crypto.randomBytes(3).toString('hex') + '.mp4');
+    const sfxDir = path.join(__dirname, 'sfx');
+    let sfxFiles = [];
+    try { sfxFiles = fs.readdirSync(sfxDir).filter((f) => /\.(mp3|wav|ogg)$/i.test(f)).sort(); } catch (e) {}
+    const useSfx = op.sfx !== false && sfxFiles.length > 0;
+    const inputs = ['-i', video];
+    if (audio) inputs.push('-i', audio);
+    const sfxTimes = [];
+    if (useSfx && clips.length > 1) {
+      let t = 0;
+      for (let i = 0; i < clips.length - 1; i++) { t += durs[i] - XF; sfxTimes.push(Math.max(0, t - 0.15)); }
+    }
+    if (useSfx) {
+      const pick = sfxFiles[0];
+      for (let i = 0; i < sfxTimes.length; i++) inputs.push('-i', path.join(sfxDir, sfxFiles[i % sfxFiles.length]));
+    }
+    const hasAudioIn = !!audio;
+    if (!hasAudioIn && !useSfx) {
+      const r = await run(ffmpeg(), ['-y', '-v', 'error', '-i', video, '-c', 'copy', finalOut], { timeout: 600000 });
+      return r.ok ? { ok: true, file: finalOut, ms: r.ms, shots: clips.length } : { ok: false, error: r.err.slice(-300) };
+    }
+    const parts = [];
+    const mixIn = [];
+    if (hasAudioIn) { parts.push('[1:a]aformat=sample_rates=48000:channel_layouts=stereo[a0]'); mixIn.push('[a0]'); }
+    for (let i = 0; i < sfxTimes.length; i++) {
+      const idx = (hasAudioIn ? 2 : 1) + i;
+      const ms = Math.round(sfxTimes[i] * 1000);
+      parts.push(`[${idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.35,adelay=${ms}|${ms}[s${i}]`);
+      mixIn.push(`[s${i}]`);
+    }
+    parts.push(`${mixIn.join('')}amix=inputs=${mixIn.length}:duration=first:normalize=0[aout]`);
+    const r = await run(ffmpeg(), ['-y', '-v', 'error', ...inputs, '-filter_complex', parts.join(';'),
+      '-map', '0:v', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-shortest', finalOut], { timeout: 600000 });
+    if (!r.ok) return { ok: false, error: r.err.slice(-300) };
+    return { ok: true, file: finalOut, ms: r.ms, shots: clips.length, transitions: clips.length > 1 ? XF : 0, sfx: sfxTimes.length, audio_synced: audioDur > 0 };
   }
   return { ok: false, error: 'عملية غير معروفة: ' + kind };
 }
@@ -469,6 +539,16 @@ function handle(req, res, u, ctx) {
 
   if (p === '/api/media/status') { json(res, 200, status(), cors); return true; }
   if (p === '/api/media/file') { serveFile(req, res, q.get('name'), cors); return true; }
+  if (p === '/api/media/selftest') {
+    const st = status();
+    const need = [];
+    if (!st.engine.sherpa) need.push('محرك الصوت (sherpa)');
+    if (!st.engine.ffmpeg) need.push('ffmpeg');
+    if (!st.engine.sd) need.push('محرك الصور (sd)');
+    if (!st.models.sd_turbo || !st.models.sd_turbo.ready) need.push('موديل SD-Turbo');
+    json(res, 200, { ok: need.length === 0, missing: need, threads: st.threads, egy: st.egy.engine }, cors);
+    return true;
+  }
   if (p === '/api/media/egy' && req.method === 'GET') { json(res, 200, egyStatus(), cors); return true; }
   if (p === '/api/media/egy' && req.method === 'POST') { json(res, 200, egyInstall(), cors); return true; }
   if (p === '/api/media/dl' && req.method === 'POST') {
