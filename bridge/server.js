@@ -116,7 +116,18 @@ async function page(fresh, useFirst) {
   return { c, sessionId };
 }
 
+/* سياسة أقل صلاحية للمتصفح: https/http بس، وممنوع العناوين الداخلية */
+function browseAllowed(url) {
+  let u2;
+  try { u2 = new URL(String(url)); } catch (e) { return { ok: false, err: 'رابط غير صالح' }; }
+  if (!/^https?:$/.test(u2.protocol)) return { ok: false, err: 'البروتوكول لازم http أو https' };
+  if (process.env.LEIL_BROWSE_PRIVATE === '1') return { ok: true };
+  const h = u2.hostname.toLowerCase();
+  if (h === 'localhost' || h === '::1' || /\.local$/.test(h) || /^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(h) || /^172\.(1[6-9]|2[0-9]|3[01])\./.test(h)) return { ok: false, err: 'العناوين الداخلية ممنوعة في التصفح' };
+  return { ok: true };
+}
 async function browse(url, action, arg, useFirst) {
+  if (url) { const chk = browseAllowed(url); if (!chk.ok) return { error: chk.err }; }
   const { c, sessionId } = await page(!!url, useFirst);
   await c.send('Page.enable', {}, sessionId);
   if (url) {
@@ -128,9 +139,16 @@ async function browse(url, action, arg, useFirst) {
     return { screenshot: 'data:image/png;base64,' + data };
   }
   if (action === 'click') {
-    const r = await c.send('Runtime.evaluate', { expression: `(()=>{const el=[...document.querySelectorAll('a,button')].find(e=>e.innerText.trim().includes(${JSON.stringify(arg)}));if(!el)return 'not found';el.click();return 'clicked: '+el.innerText.trim().slice(0,60)})()`, returnByValue: true }, sessionId);
+    const before = await c.send('Runtime.evaluate', { expression: '({url:location.href,text:(document.body?document.body.innerText:\'\').slice(0,400)})', returnByValue: true }, sessionId);
+    const r = await c.send('Runtime.evaluate', { expression: `(()=>{const el=[...document.querySelectorAll('a,button,input[type=submit]')].find(e=>(e.innerText||e.value||'').trim().includes(${JSON.stringify(arg)}));if(!el)return 'not found';el.click();return 'clicked: '+((el.innerText||el.value||'').trim().slice(0,60))})()`, returnByValue: true }, sessionId);
     await new Promise(r2 => setTimeout(r2, 2000));
-    return { result: r.result.value };
+    const after = await c.send('Runtime.evaluate', { expression: '({url:location.href,text:(document.body?document.body.innerText:\'\').slice(0,400)})', returnByValue: true }, sessionId);
+    const b = before.result.value || {}, a = after.result.value || {};
+    return { result: r.result.value, verified: { urlChanged: b.url !== a.url, textChanged: b.text !== a.text, url: a.url } };
+  }
+  if (action === 'links') {
+    const r = await c.send('Runtime.evaluate', { expression: '[...document.querySelectorAll(\'a\')].slice(0,60).map(a=>({t:(a.innerText||\'\').trim().slice(0,60),h:a.href}))', returnByValue: true }, sessionId);
+    return { links: r.result.value };
   }
   const r = await c.send('Runtime.evaluate', { expression: `({title:document.title,url:location.href,text:(document.body?document.body.innerText:'').slice(0,6000)})`, returnByValue: true }, sessionId);
   return r.result.value;
@@ -1223,6 +1241,7 @@ async function handle(req, res) {
   }
   if (u.pathname.startsWith('/api/browse')) {
     try {
+      if (!tokenOk(req)) { res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' }); return res.end(JSON.stringify({ error: 'token' })); }
       const url = u.searchParams.get('url'); const action = u.searchParams.get('action') || 'read'; const arg = u.searchParams.get('arg') || '';
       const out = await browse(url, action, arg, u.searchParams.get('target') === 'first');
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
