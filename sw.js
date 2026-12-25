@@ -1,9 +1,9 @@
-const CACHE = 'leil-v107';
+const CACHE = 'leil-v108';
 const SHELL = ['./','./index.html','./app.css','./manifest.webmanifest',
   './icons/icon-192.png','./icons/icon-512.png','./icons/apple-touch-icon.png',
-  './js/skills.js?v=107','./js/catalog.js?v=107','./js/skills-extra.js?v=107','./js/providers.js?v=107',
-  './js/local-gpu.js?v=107','./js/cpu.js?v=107','./js/local.js?v=107','./js/check.js?v=107',
-  './js/learn.js?v=107','./js/why.js?v=107','./js/files.js?v=107','./js/security.js?v=107','./js/custom.js?v=107','./js/wllama-run.js?v=107','./js/models.js?v=107','./js/store.js?v=107','./vendor/pdf.min.js','./js/app.js?v=107'];
+  './js/skills.js?v=108','./js/catalog.js?v=108','./js/skills-extra.js?v=108','./js/providers.js?v=108',
+  './js/local-gpu.js?v=108','./js/cpu.js?v=108','./js/local.js?v=108','./js/check.js?v=108',
+  './js/learn.js?v=108','./js/why.js?v=108','./js/files.js?v=108','./js/security.js?v=108','./js/custom.js?v=108','./js/wllama-run.js?v=108','./js/models.js?v=108','./js/store.js?v=108','./vendor/pdf.min.js','./js/app.js?v=108'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).catch(() => {}).then(() => self.skipWaiting()));

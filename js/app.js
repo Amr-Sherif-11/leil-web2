@@ -143,6 +143,15 @@
   function saveRules() { save(LS.rules, rules); try { rulesMirror(); } catch (e) {} }
   function uid(p) { return (p || 'x') + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
   function esc(s) { return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+  /* تاريخ عربي مقروء: 2026-12-25 → ٢٥ ديسمبر */
+  const AR_MONTHS = ['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر'];
+  function arDate(iso) {
+    const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!m) return String(iso || '');
+    const d = parseInt(m[3], 10), mo = parseInt(m[2], 10) - 1;
+    if (!(mo >= 0 && mo < 12)) return String(iso || '');
+    return String(d).replace(/[0-9]/g, function (x) { return '٠١٢٣٤٥٦٧٨٩'[+x]; }) + ' ' + AR_MONTHS[mo];
+  }
   const isAr = () => S.lang === 'ar';
 
   /* ---------- device ---------- */
@@ -580,7 +589,7 @@
     if (c.summary) hist = [{ role: 'user', content: '[ملخص الكلام اللي فات]\n' + c.summary }, { role: 'assistant', content: 'تمام، فاكر.' }].concat(hist);
     if (!hist.length) return hist;
     const last = hist[hist.length - 1];
-    if (ctx && ctx.text) last.content = last.content + '\n\n---\n' + ctx.text + '\n---\n(استخدم المستند فوق في الإجابة، ولو السؤال عن حاجة مش موجودة فيه قول إنها مش في الملف)';
+    if (ctx && ctx.text) last.content = last.content + '\n\n---\n' + ctx.text + '\n---\n(استخدم المستند فوق في الإجابة، ولو السؤال عن حاجة مش موجودة فيه قول إنها مش في الملف. وكل معلومة بتاخدها من المستند اذكر بعدها اسم الملف ورقم الصفحة بين قوسين، مثال: (تقرير.pdf — صفحة ٣))';
     if (imgs && imgs.length) last.images = imgs;
     return hist;
   }
@@ -651,9 +660,13 @@
       const fchips = (m.files && m.files.length) ? '<div class="filechips">' + m.files.map(f =>
         '<span class="fchip">' + (f.kind === 'image' ? '🖼' : '📄') + ' ' + esc(f.name) + (f.meta ? ' <i>' + esc(f.meta) + '</i>' : '') + '</span>').join('') + '</div>' : '';
       const thumbs = (m.thumbs && m.thumbs.length) ? '<div class="thumbs">' + m.thumbs.map(t => '<img src="' + esc(t) + '" alt="" loading="lazy">').join('') + '</div>' : '';
+      const memSrc = (m.mem && m.mem.length) ? '<div class="mem-src">من الذاكرة: ' + m.mem.slice(0, 3).map(function (x) { return esc(x.source || 'محادثة') + (x.date ? ' — ' + esc(arDate(x.date)) : ''); }).join(' · ') + (m.mem.length > 3 ? ' +' + (m.mem.length - 3) : '') + '</div>' : '';
+      const docSrc = (m.docs && m.docs.length) ? '<div class="mem-src doc-src">من الملف: ' + m.docs.map(function (d) {
+        return esc(d.name) + (d.pages && d.pages.length ? ' — صفحة ' + d.pages.map(function (p) { return String(p).replace(/[0-9]/g, function (x) { return '٠١٢٣٤٥٦٧٨٩'[+x]; }); }).join('، ') : '');
+      }).join(' · ') + '</div>' : '';
       const body = m.image ? '<img class="gen" src="' + esc(m.image) + '" alt="' + esc(m.content) + '" loading="lazy">' : fchips + thumbs + md(m.content);
       return '<div class="msg ' + (isUser ? 'user' : 'bot') + '"><div class="avatar">' + (isUser ? ICON_USER : ICON_MOON) + '</div>' +
-        '<div class="bubble">' + body + '<div class="meta">' + meta.join('') + '</div>' +
+        '<div class="bubble">' + body + memSrc + docSrc + '<div class="meta">' + meta.join('') + '</div>' +
         (m.think ? '<div class="ag-think" id="think-' + i + '" hidden>' + thinkHTML(m.think) + '</div>' : '') + '</div></div>';
     }).join('');
   }
@@ -695,9 +708,13 @@
 
   function memoryHTML() {
     const res = searchMemory(memQuery, 60);
-    return '<div class="card"><h3>ذاكرة ليل</h3><p class="small">كل اللي بيتقال في الشات بيتخزن هنا على جهازك، والبحث بيلاقيه في أقل من ثانية. ' + mem.length + ' مدخل.</p>' +
+    const memN = NATIVE.available ? (MEMINFO.count || mem.length) : mem.length;
+    /* نحدّث عدد مداخل SQLite كل مرة تفتح فيها صفحة الذاكرة */
+    if (NATIVE.available) { fetch(bridgeBase() + '/api/mem?emb=1').then(function (r) { return r.json(); }).then(function (j) { if (j && typeof j.count === 'number' && j.count !== MEMINFO.count) { MEMINFO.count = j.count; render(); } }).catch(function () {}); }
+    return '<div class="card"><h3>ذاكرة ليل</h3><p class="small">كل اللي بيتقال في الشات بيتخزن هنا على جهازك، والبحث بيلاقيه في أقل من ثانية. ' + memN + ' مدخل.</p>' +
       '<input class="search" id="mem-q" placeholder="دوّر في كل اللي اتكلمنا فيه…" value="' + esc(memQuery) + '">' +
-      '<div class="row"><button class="mini" data-act="mem-add-open">أضف معلومة تحفظها</button></div>' +
+      '<div class="row"><button class="mini" data-act="mem-add-open">أضف معلومة تحفظها</button><button class="mini" data-act="mem-backup">نسخة احتياطية</button><button class="mini" data-act="mem-backups">الاستعادة</button></div>' +
+      '<div id="mem-backup-out" class="small" style="margin-top:6px"></div>' +
       '<div id="mem-add" hidden style="margin-top:8px"><textarea class="big" id="mem-new" placeholder="مثال: بحب الردود القصيرة. مشروعي الجديد اسمه كذا."></textarea>' +
       '<button class="mini gold" style="margin-top:8px" data-act="mem-add">احفظ</button></div></div>' +
       (res.length ? res.map(m => '<div class="memrow" data-act="mem-open" data-ref="' + esc(m.ref) + '">' + highlight(m.text, memQuery) +
@@ -1141,8 +1158,11 @@
       const r = await fetch(bridgeBase() + '/api/mem?max=' + capM + '&q=' + encodeURIComponent(String(text || '').slice(0, 200)), { signal: ctl });
       const j = await r.json();
       MEMINFO.count = j.count || 0; MEMINFO.lastRetrieved = j.chars || 0;
-      if (!j.items || !j.items.length) return '';
-      return 'ذكريات ذات صلة من ذاكرة ليل على جهازك:\n' + j.items.map(it => '- ' + String(it.text).replace(/\s+/g, ' ').slice(0, 220)).join('\n');
+      if (!j.items || !j.items.length) { MEMINFO.last = []; return ''; }
+      /* كل ذكرى بتتحقن بمصدرها وتاريخها — والموديل بيتشجّع يقولهم لو سأله المستخدم */
+      MEMINFO.last = j.items.map(function (it) { return { source: it.source || '', date: it.date || '', how: it.how || '', text: String(it.text).slice(0, 120) }; });
+      return 'ذكريات ذات صلة من ذاكرة ليل على جهازك (كل واحدة بمصدرها وتاريخها — لو استخدمت معلومة منهم قول مصدرها):\n' +
+        j.items.map(function (it) { return '- [' + (it.source || 'محادثة') + (it.date ? ' — ' + it.date : '') + '] ' + String(it.text).replace(/\s+/g, ' ').slice(0, 220); }).join('\n');
     } catch (e) { return ''; }
   }
   function memSave(text, role, chat) {
@@ -1230,6 +1250,19 @@
     const n = S.userName || 'عمرو';
     if (S.genStyle === 'msa') return 'أنت «ليل»، المساعد الشخصي لـ' + n + '. أجب بالعربية الفصحى البسيطة في جمل قصيرة ومفيدة، بلا مقدمات ولا اعتذار. إن لم تكن تعرف فقل: لا أعرف.';
     return 'انت «ليل»، مساعد ' + n + ' الشخصي. اتكلم بالعامية المصرية، ردودك قصيرة ومفيدة، من غير مقدمات ولا اعتذار. لو مش عارف قول مش عارف.';
+  }
+  /* برومبت المحرك المحلي: الشخصية + اللي عارفه عنه + المهارات المفعّلة + تعليماته الدائمة */
+  function localSystemPrompt() {
+    let s = shortPrompt();
+    try {
+      const pf = profileLines().slice(0, 4);
+      if (pf.length) s += '\n\nاللي انت عارفه عنه: ' + pf.join(' · ').slice(0, 320);
+    } catch (e) {}
+    const sel = SKILLS.filter(x => (S.activeSkills || []).includes(x.n)).slice(0, 4);
+    if (sel.length) s += '\n\nمهارات مفعّلة — التزم بخطواتها لما الطلب يخصها:\n' +
+      sel.map(x => '- ' + x.t + ': ' + String(x.p || '').slice(0, 150)).join('\n');
+    if (S.extra && String(S.extra).trim()) s += '\n\nتعليمات دائمة من صاحبه: ' + String(S.extra).trim().slice(0, 300);
+    return s;
   }
   function hasKey() {
     return Object.keys(S.providers || {}).some(id => {
@@ -2061,7 +2094,7 @@
         } catch (e) {}
         const img = await E.image(S, ip);
         c.msgs.push({ role:'assistant', content:text, image:img.url, provider:img.provider, model:img.model, ts:Date.now() });
-      } else if ((routeCat === 'offline' || S.offline) && !imgs.length && (anyLocal() || NATIVE.ready) && S.engine !== 'cloud' && !cloudFirst()) {
+      } else if ((routeCat === 'offline' || S.offline || docs.length) && !imgs.length && (anyLocal() || NATIVE.ready) && S.engine !== 'cloud' && !cloudFirst()) {
         let localDone = false;
         try {
           const hist = histWithDocs(c, -6, ctx, null);
@@ -2076,7 +2109,7 @@
           const ENG = _wa ? window.LeilWllama : LOCAL;
           /* محرك الكمبيوتر (llama.cpp أصلي) بيمسك الأول لو شغال — وأسرع بكتير من WASM */
           const _useNative = !!NATIVE.ready;
-          let _sys = (_useNative || _wa) ? shortPrompt() : systemPrompt(true);
+          let _sys = (_useNative || _wa) ? localSystemPrompt() : systemPrompt(true);
           /* القواعد اللي اتعلمتها من تصحيحاته لازم توصل للموديل المحلي كمان مش للسحابة بس */
           const _rb = LEARN.promptBlock(rules);
           if (_rb) { _sys += '\n\n' + _rb.slice(0, 1200); saveRules(); }
@@ -2125,10 +2158,10 @@
           const _eng = (window.LeilWllama && window.LeilWllama.isLoaded()) ? window.LeilWllama : LOCAL;
           const _prov = _useNative ? 'كمبيوتر · llama.cpp' : 'محلي';
           const _model = _useNative ? String(NATIVE.model || '').replace(/\.gguf$/i, '') : String((_eng.info().model || '')).split('-').slice(0, 3).join('-');
-          c.msgs.push({ role:'assistant', content: out || acc, provider: _prov, model:_model, route: _useNative ? 'llama.cpp أصلي' : CAT_LABEL[routeCat], think: _think || null, ts:Date.now() });
+          c.msgs.push({ role:'assistant', content: out || acc, provider: _prov, model:_model, route: _useNative ? 'llama.cpp أصلي' : CAT_LABEL[routeCat], think: _think || null, mem: (MEMINFO.last && MEMINFO.last.length) ? MEMINFO.last : null, docs: (ctx && ctx.used && ctx.used.length) ? ctx.used : null, ts:Date.now() });
           memSave(text, 'user', c.id); memSave(out || acc, 'assistant', c.id);
           localDone = true;
-        } catch (e) { localState.error = 'المحلي فشل: ' + e.message; }
+        } catch (e) { localState.error = 'المحلي فشل: ' + e.message; try { console.error('LOCALFAIL ' + (e && e.message) + ' | ' + ((e && e.stack) || '').slice(0, 400)); } catch (x) {} }
         if (!localDone) {
           const hist = histWithDocs(c, isDesktop() ? -24 : -12, ctx, imgs);
           const res = await E.chat({ order: routeOrder, providers: S.providers }, systemPrompt(false, text), hist, a => {
@@ -2139,7 +2172,7 @@
           recordOutcome(routeCat, res.provider.id, true);
           (res.attempts || []).forEach(a => { if (a.why && a.why !== 'auth' && a.why !== 'empty') recordOutcome(routeCat, a.id, false); });
           c.msgs.push({ role:'assistant', content:res.text, provider:res.provider.name, model:res.model,
-            fallback:skipped.length ? skipped : null, route: localMissed ? 'سحابة (المحلي مش محمّل)' : CAT_LABEL[routeCat], ts:Date.now() });
+            fallback:skipped.length ? skipped : null, route: localMissed ? 'سحابة (المحلي مش محمّل)' : CAT_LABEL[routeCat], docs: (ctx && ctx.used && ctx.used.length) ? ctx.used : null, ts:Date.now() });
           indexMemory(res.text, 'chat', c.id);
         }
       } else {
@@ -2168,7 +2201,7 @@
         recordOutcome(routeCat, res.provider.id, true);
         (res.attempts || []).forEach(a => { if (a.why && a.why !== 'auth' && a.why !== 'empty') recordOutcome(routeCat, a.id, false); });
         c.msgs.push({ role:'assistant', content:res.text, provider:res.provider.name, model:res.model,
-          fallback:skipped.length ? skipped : null, route: localMissed ? 'سحابة (المحلي مش محمّل)' : CAT_LABEL[routeCat], ts:Date.now() });
+          fallback:skipped.length ? skipped : null, route: localMissed ? 'سحابة (المحلي مش محمّل)' : CAT_LABEL[routeCat], docs: (ctx && ctx.used && ctx.used.length) ? ctx.used : null, ts:Date.now() });
         indexMemory(res.text, 'chat', c.id);
       }
       saveChats(); saveMem();
@@ -2807,6 +2840,44 @@
           render();
         })
         .catch(function (e) { FS.runErr = String(e.message || e); render(); });
+    }
+    else if (act === 'mem-backup') {
+      const out = document.getElementById('mem-backup-out');
+      if (out) out.textContent = 'بنعمل نسخة…';
+      fetch(bridgeBase() + '/api/mem', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ op: 'backup' }) })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (out) out.innerHTML = j.ok
+            ? '✓ نسخة محفوظة: <b>' + esc(j.file) + '</b> — ' + Math.round((j.bytes || 0) / 1024) + ' كيلو · ' + (j.memories || 0) + ' ذكرى · فحص سلامة: تمام'
+            : '✗ ' + esc(j.err || 'فشلت');
+        }).catch(function (e) { if (out) out.textContent = '✗ ' + String(e.message || e).slice(0, 60); });
+    }
+    else if (act === 'mem-backups') {
+      const out = document.getElementById('mem-backup-out');
+      if (out) out.textContent = 'بنجيب القائمة…';
+      fetch(bridgeBase() + '/api/mem?backups=1').then(function (r) { return r.json(); }).then(function (j) {
+        if (!out) return;
+        const list = j.backups || [];
+        if (!list.length) { out.textContent = 'مفيش نسخ احتياطية لسه.'; return; }
+        out.innerHTML = '<b>النسخ:</b>' + list.map(function (b) {
+          return '<div style="margin-top:4px">' + esc(b.file) + ' <span class="small">(' + Math.round((b.bytes || 0) / 1024) + ' كيلو)</span> ' +
+            '<button class="mini" data-act="mem-restore" data-file="' + esc(b.file) + '">استعادة</button></div>';
+        }).join('');
+      }).catch(function (e) { if (out) out.textContent = '✗ ' + String(e.message || e).slice(0, 60); });
+    }
+    else if (act === 'mem-restore') {
+      const f = el.getAttribute('data-file') || '';
+      const out = document.getElementById('mem-backup-out');
+      if (!confirm('استعادة الذاكرة من النسخة دي؟ الذاكرة الحالية هتتحفظ كنسخة أمان قبل الاستبدال.')) return;
+      if (out) out.textContent = 'بنستعيد…';
+      fetch(bridgeBase() + '/api/mem', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ op: 'restore', file: f }) })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (out) out.innerHTML = j.ok
+            ? '✓ اترجعت ' + (j.memories || 0) + ' ذكرى من ' + esc(j.restoredFrom) + ' (كان فيه ' + (j.before || 0) + ' — محفوظة في نسخة أمان)'
+            : '✗ ' + esc(j.err || 'فشلت');
+          if (j.ok) probeNative();
+        }).catch(function (e) { if (out) out.textContent = '✗ ' + String(e.message || e).slice(0, 60); });
     }
     else if (act === 'native-refresh') { toast('بنفحص الجسر…'); probeNative().then(function (n) { toast(n.ready ? 'المحرك شغال: ' + (n.model || '') : (n.err || 'مش شغال')); }); }
     else if (act === 'native-start') {

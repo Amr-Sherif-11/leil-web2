@@ -229,6 +229,14 @@ window.LeilFiles = (function () {
   }
 
   /* ---------- بناء سياق المستندات ---------- */
+  /* رقم الصفحة من مكان المقطع جوه نص PDF (العلامات بتتحط وقت القراءة) */
+  function pageAt(text, pos) {
+    var head = String(text || '').slice(0, pos);
+    var re = /—\s*صفحة\s*(\d+)\s*—/g, m = null, last = 0;
+    while ((m = re.exec(head))) last = parseInt(m[1], 10);
+    return last;
+  }
+
   function buildContext(docs, question, budget) {
     var texts = docs.filter(function (d) { return d && d.text; });
     if (!texts.length) return { text: '', used: [] };
@@ -237,10 +245,17 @@ window.LeilFiles = (function () {
     texts.forEach(function (d) {
       var chunks = chunkText(d.text);
       var picked = pickChunks(chunks, question, per);
-      var body = picked.map(function (c) { return c.text; }).join('\n…\n');
+      /* مكان كل مقطع في النص الأصلي عشان نعرف صفحته */
+      var cursor = 0, starts = chunks.map(function (c) { var i = d.text.indexOf(c.text.slice(0, 60), cursor); if (i < 0) i = cursor; cursor = i + c.text.length; return i; });
+      var pages = [];
+      var body = picked.map(function (c) {
+        var pg = d.pages ? pageAt(d.text, starts[c.i] || 0) : 0;
+        if (pg && pages.indexOf(pg) < 0) pages.push(pg);
+        return (pg ? '[صفحة ' + pg + '] ' : '') + c.text;
+      }).join('\n…\n');
       parts.push('### المستند: ' + d.name + (d.pages ? ' (' + d.pages + ' صفحة)' : '') +
-        '\n(جزء ' + (picked.length) + ' من ' + chunks.length + ' من الملف)\n' + body);
-      used.push({ name: d.name, chunks: picked.length, total: chunks.length });
+        '\n(جزء ' + (picked.length) + ' من ' + chunks.length + ' من الملف)' + (pages.length ? '\nصفحات: ' + pages.join('، ') : '') + '\n' + body);
+      used.push({ name: d.name, pages: pages, chunks: picked.length, total: chunks.length });
     });
     return { text: parts.join('\n\n'), used: used };
   }

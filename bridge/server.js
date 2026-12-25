@@ -1,0 +1,1130 @@
+#!/usr/bin/env node
+/* Leil Bridge — يشغّل التطبيق على جهازك ويدّي ليل متصفح حقيقي.
+   تشغيل:  node bridge/server.js     ثم افتح  http://127.0.0.1:8787
+   بدون أي مكتبات خارجية. محتاج Node 22+ وChrome/Edge مثبت. */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+const os = require('os');
+
+const crypto = require('crypto');
+const media = require('./media');
+const PORT = process.env.PORT || 8787;
+const TOKEN = process.env.LEIL_TOKEN || crypto.randomBytes(16).toString('hex');
+const ALLOW_ORIGINS = new Set(['http://127.0.0.1:' + (process.env.PORT || 8787), 'http://localhost:' + (process.env.PORT || 8787)]);
+function corsFor(req) {
+  const o = req.headers.origin;
+  if (o && ALLOW_ORIGINS.has(o)) return { 'Access-Control-Allow-Origin': o, 'Vary': 'Origin' };
+  return {};
+}
+function tokenOk(req) {
+  const h = req.headers['x-leil-token'];
+  const c = String(req.headers.cookie || '').match(/leil_bridge=([^;]+)/);
+  const val = h || (c && c[1]);
+  return !!val && val === TOKEN;
+}
+const ROOT = path.resolve(__dirname, '..');
+const MIME = { '.html':'text/html; charset=utf-8', '.js':'text/javascript; charset=utf-8', '.css':'text/css; charset=utf-8',
+  '.json':'application/json; charset=utf-8', '.webmanifest':'application/manifest+json', '.png':'image/png', '.jpg':'image/jpeg',
+  '.svg':'image/svg+xml', '.md':'text/plain; charset=utf-8' };
+
+function findChrome() {
+  const c = [
+    process.env.CHROME_PATH,
+    '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
+  ].filter(Boolean);
+  return c.find(p => { try { return fs.existsSync(p); } catch (e) { return false; } }) || null;
+}
+
+let browserProc = null, cdp = null, targetId = null, firstTargetId = null;
+
+/* مزوّدين المتصفح بيمنع الاتصال المباشر بيهم (CORS) — بيمروا من هنا */
+const PROXY_HOSTS = new Set(['api.cerebras.ai','integrate.api.nvidia.com','api.sambanova.ai','api.together.xyz',
+  'api.mistral.ai','router.huggingface.co','models.github.ai','api.groq.com','openrouter.ai','generativelanguage.googleapis.com']);
+
+async function cdpConnect() {
+  if (cdp) return cdp;
+  const chrome = findChrome();
+  if (!chrome) throw new Error('مش لاقي Chrome أو Edge على الجهاز. حدد المسار في CHROME_PATH.');
+  if (!browserProc) {
+    const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'leil-chrome-'));
+    browserProc = spawn(chrome, ['--headless=new', '--window-size=1400,900', '--remote-debugging-port=9222', '--user-data-dir=' + profile,
+      '--no-first-run', '--no-default-browser-check', '--disable-gpu', 'about:blank'], { stdio: 'ignore' });
+  }
+  let wsUrl = null;
+  for (let i = 0; i < 40 && !wsUrl; i++) {
+    await new Promise(r => setTimeout(r, 250));
+    try {
+      const r = await fetch('http://127.0.0.1:9222/json/version');
+      const j = await r.json(); wsUrl = j.webSocketDebuggerUrl;
+    } catch (e) {}
+  }
+  if (!wsUrl) throw new Error('المتصفح مفتحش. جرب تشغله يدوي.');
+  const ws = new WebSocket(wsUrl);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('فشل الاتصال بالمتصفح')); });
+  let id = 0; const pending = new Map();
+  ws.onmessage = ev => { const m = JSON.parse(ev.data); if (m.id && pending.has(m.id)) { const { res, rej } = pending.get(m.id); pending.delete(m.id); m.error ? rej(new Error(m.error.message)) : res(m.result); } };
+  cdp = {
+    send(method, params, sessionId) {
+      const msg = { id: ++id, method, params: params || {} };
+      if (sessionId) msg.sessionId = sessionId;
+      return new Promise((res, rej) => { pending.set(msg.id, { res, rej }); ws.send(JSON.stringify(msg)); setTimeout(() => { if (pending.has(msg.id)) { pending.delete(msg.id); rej(new Error('timeout: ' + method)); } }, 45000); });
+    },
+    close() { try { ws.close(); } catch (e) {} cdp = null; }
+  };
+  return cdp;
+}
+
+async function page(fresh, useFirst) {
+  const c = await cdpConnect();
+  if (useFirst && firstTargetId) {
+    targetId = firstTargetId;
+  } else if (fresh || !targetId) {
+    const { targetId: tid } = await c.send('Target.createTarget', { url: 'about:blank' });
+    targetId = tid;
+    if (!firstTargetId) firstTargetId = tid;
+  }
+  const { sessionId } = await c.send('Target.attachToTarget', { targetId, flatten: true });
+  return { c, sessionId };
+}
+
+async function browse(url, action, arg, useFirst) {
+  const { c, sessionId } = await page(!!url, useFirst);
+  await c.send('Page.enable', {}, sessionId);
+  if (url) {
+    await c.send('Page.navigate', { url }, sessionId);
+    await new Promise(r => setTimeout(r, 2500));
+  }
+  if (action === 'screenshot') {
+    const { data } = await c.send('Page.captureScreenshot', { format: 'png' }, sessionId);
+    return { screenshot: 'data:image/png;base64,' + data };
+  }
+  if (action === 'click') {
+    const r = await c.send('Runtime.evaluate', { expression: `(()=>{const el=[...document.querySelectorAll('a,button')].find(e=>e.innerText.trim().includes(${JSON.stringify(arg)}));if(!el)return 'not found';el.click();return 'clicked: '+el.innerText.trim().slice(0,60)})()`, returnByValue: true }, sessionId);
+    await new Promise(r2 => setTimeout(r2, 2000));
+    return { result: r.result.value };
+  }
+  const r = await c.send('Runtime.evaluate', { expression: `({title:document.title,url:location.href,text:(document.body?document.body.innerText:'').slice(0,6000)})`, returnByValue: true }, sessionId);
+  return r.result.value;
+}
+
+function findLlama() {
+  const base = path.join(__dirname, 'llama');
+  const plat = process.platform;
+  const names = plat === 'win32' ? ['llama-cli.exe'] : ['llama-cli'];
+  const dirs = plat === 'win32' ? [path.join(base, 'win')] : plat === 'darwin' ? [path.join(base, 'mac'), base] : [path.join(base, 'linux'), base];
+  const cands = [process.env.LLAMA_BIN].filter(Boolean);
+  dirs.forEach(d => names.forEach(n => cands.push(path.join(d, n))));
+  cands.push('/usr/local/bin/llama-cli', '/usr/bin/llama-cli');
+  return cands.find(p => { try { return fs.existsSync(p); } catch (e) { return false; } }) || null;
+}
+function findLlamaServer() {
+  const base = process.env.LEIL_LLAMA_DIR || path.join(__dirname, 'llama');
+  const plat = process.platform;
+  const name = plat === 'win32' ? 'llama-server.exe' : 'llama-server';
+  const dirs = plat === 'win32' ? [path.join(base, 'win')] : plat === 'darwin' ? [path.join(base, 'mac'), base] : [path.join(base, 'linux'), base];
+  const cands = [process.env.LLAMA_SERVER].filter(Boolean);
+  dirs.forEach(d => cands.push(path.join(d, name)));
+  cands.push('/usr/local/bin/llama-server', '/usr/bin/llama-server');
+  return cands.find(p => { try { return fs.existsSync(p); } catch (e) { return false; } }) || null;
+}
+
+/* ---------- llama-server: عملية واحدة عايشة مع التطبيق ---------- */
+const LLM_PORT = Number(process.env.LLM_PORT || 8081);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let llm = { proc: null, ready: false, starting: false, model: '', err: '', port: LLM_PORT, startedAt: 0, bin: '' };
+
+function rssMB(pid) {
+  try {
+    if (process.platform === 'linux') {
+      const t = fs.readFileSync('/proc/' + pid + '/status', 'utf8');
+      const m = t.match(/VmRSS:\s+(\d+)\s+kB/);
+      return m ? Math.round(parseInt(m[1], 10) / 1024) : null;
+    }
+    const out = require('child_process').execSync('ps -o rss= -p ' + pid, { encoding: 'utf8' });
+    return Math.round(parseInt(out.trim(), 10) / 1024) || null;
+  } catch (e) { return null; }
+}
+
+function llmStatus() {
+  const state = llm.ready ? 'READY' : llm.starting ? 'LOADING' : (llm.err ? 'ERROR' : 'OFF');
+  return { state: state, ready: !!llm.ready, starting: !!llm.starting, model: llm.model ? path.basename(llm.model) : '', err: llm.err,
+    port: LLM_PORT, bin: llm.bin || '', rssMB: llm.proc ? rssMB(llm.proc.pid) : null,
+    uptimeSec: llm.startedAt ? Math.round((Date.now() - llm.startedAt) / 1000) : 0,
+    loadMs: llm.loadMs || 0, restarts: llm.restarts || 0 };
+}
+function sysInfo() {
+  const c = os.cpus() || [];
+  return { cpu: (c[0] && c[0].model) || 'غير معروف', cores: c.length, threads: Math.max(2, Math.min(4, c.length)),
+    memGB: Math.round(os.totalmem() / 1073741824 * 10) / 10, platform: process.platform, arch: process.arch };
+}
+
+function stopServer() {
+  llm.want = '';
+  if (llm.proc) { try { llm.proc.kill('SIGTERM'); } catch (e) {} try { setTimeout(() => { try { llm.proc && llm.proc.kill('SIGKILL'); } catch (e) {} }, 3000); } catch (e) {} }
+  llm.proc = null; llm.ready = false; llm.starting = false;
+}
+
+async function startServer(modelPath) {
+  if (llm.proc && llm.ready && llm.model === modelPath) return llmStatus();
+  stopServer();
+  const bin = findLlamaServer();
+  if (!bin) { llm.err = 'llama-server مش موجود في bridge/llama'; return llmStatus(); }
+  if (!modelPath) { llm.err = 'مفيش موديل .gguf في bridge/models'; return llmStatus(); }
+  const threads = Math.max(2, Math.min(4, os.cpus().length));
+  const args = ['-m', modelPath, '--host', '127.0.0.1', '--port', String(LLM_PORT),
+    '-c', String(process.env.LLM_CTX || (os.totalmem() >= 6 * 1073741824 ? 3072 : 2048)), '-t', String(threads), '--parallel', '1', '-ngl', String(process.env.LLM_NGL || 0),
+    '--jinja', '--no-webui'];
+  const prevRestarts = llm.restarts || 0;
+  llm = { proc: null, ready: false, starting: true, model: modelPath, err: '', port: LLM_PORT, startedAt: Date.now(), bin: bin,
+    want: modelPath, restarts: prevRestarts, loadMs: 0 };
+  let errBuf = '';
+  let proc;
+  try {
+    proc = spawn(bin, args, { cwd: path.dirname(bin), stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) { llm.err = String(e.message || e); llm.starting = false; return llmStatus(); }
+  llm.proc = proc;
+  proc.stderr.on('data', d => { errBuf = (errBuf + d.toString()).slice(-2000); });
+  proc.on('exit', code => {
+    if (llm.proc !== proc) return;                      /* اتقفل بقصد أو اتبدّل */
+    if (!llm.ready) llm.err = 'llama-server وقف (' + code + '): ' + errBuf.slice(-300);
+    llm.proc = null; llm.ready = false; llm.starting = false;
+    const want = llm.want;
+    /* رجوع تلقائي: المحرك وقع لوحده — بنشغّله تاني (٣ محاولات بس عشان مايتلفّش في لوب) */
+    if (want && (llm.restarts || 0) < 3) {
+      llm.restarts = (llm.restarts || 0) + 1;
+      console.log('ليل: llama-server وقع — بنشغّله تاني (' + llm.restarts + '/3)');
+      setTimeout(() => { if (!llm.proc && llm.want === want) startServer(want).catch(() => {}); }, 2500);
+    }
+  });
+  for (let i = 0; i < 240; i++) {
+    await sleep(500);
+    if (!llm.proc) break;
+    try {
+      const r = await fetch('http://127.0.0.1:' + LLM_PORT + '/health');
+      if (r.ok) { llm.ready = true; llm.starting = false; llm.err = ''; llm.loadMs = Date.now() - llm.startedAt; writeState({ defaultModel: path.basename(modelPath) }); return llmStatus(); }
+    } catch (e) {}
+  }
+  llm.starting = false;
+  if (!llm.ready && !llm.err) llm.err = 'llama-server ماقامش في دقيقتين: ' + errBuf.slice(-300);
+  return llmStatus();
+}
+
+function findGguf() {
+  const dirs = [process.env.LEIL_MODELS || path.join(__dirname, 'models'), path.join(__dirname, '..', 'models')];
+  const st = readState();
+  const want = st.defaultModel || st.lastModel;
+  for (const dir of dirs) {
+    try {
+      const all = fs.readdirSync(dir).filter(x => x.toLowerCase().endsWith('.gguf'));
+      if (want && all.includes(want)) return path.join(dir, want);
+      const f = all.sort((a, b) => a.localeCompare(b))[0];
+      if (f) return path.join(dir, f);
+    } catch (e) {}
+  }
+  return null;
+}
+function llamaRun(bin, model, prompt) {
+  return new Promise((resolve, reject) => {
+    const args = ['-m', model, '-p', prompt, '-n', '128', '--no-display-prompt', '-t', String(Math.max(2, os.cpus().length - 1))];
+    const p = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], cwd: path.dirname(bin) });
+    let out = '', err = '';
+    const t = setTimeout(() => { try { p.kill(); } catch (e) {} reject(new Error('timeout')); }, 180000);
+    p.stdout.on('data', d => out += d);
+    p.stderr.on('data', d => err += d);
+    p.on('close', code => {
+      clearTimeout(t);
+      if (code !== 0) return reject(new Error(err.slice(-300) || ('exit ' + code)));
+      const all = out + '\n' + err;
+      const m = all.match(/Generation:\s*([\d.]+)\s*t\/s/);
+      let raw = (out + '\n' + err).replace(/\x1b\[[0-9;]*m/g, '').replace(/\u0008/g, '');
+      const segs = raw.split('\n> ');
+      let ans = '';
+      for (const sg of segs) { if (sg.includes('Generation:') || sg.includes('[ Prompt:')) { ans = sg.split('\n[')[0]; break; } }
+      if (!ans) ans = segs.length > 1 ? segs[1].split('\n[')[0] : '';
+      const lines = ans.split('\n');
+      if (lines.length > 1 && lines[0].trim() && prompt && lines[0].includes(String(prompt).slice(0, 12))) lines.shift();
+      const text = lines.join('\n').trim();
+      resolve({ text, tokPerSec: m ? parseFloat(m[1]) : null });
+    });
+  });
+}
+
+/* ---------- ذاكرة SQLite مستقلة عن المحرك ---------- */
+let memDb = null, memErr = '';
+function memOpen() {
+  if (memDb) return memDb;
+  try {
+    const { DatabaseSync } = require('node:sqlite');
+    const file = process.env.LEIL_DB || path.join(__dirname, 'leil.db');
+    const db = new DatabaseSync(file);
+    db.exec('PRAGMA journal_mode = WAL');
+    db.exec('CREATE TABLE IF NOT EXISTS mem (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, role TEXT, chat TEXT, text TEXT)');
+    db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(text, content='mem', content_rowid='id')");
+    db.exec("CREATE TRIGGER IF NOT EXISTS mem_ai AFTER INSERT ON mem BEGIN INSERT INTO mem_fts(rowid, text) VALUES (new.id, new.text); END");
+    db.exec("CREATE TRIGGER IF NOT EXISTS mem_ad AFTER DELETE ON mem BEGIN INSERT INTO mem_fts(mem_fts, rowid, text) VALUES('delete', old.id, old.text); END");
+    db.exec('CREATE TABLE IF NOT EXISTS rules (id TEXT PRIMARY KEY, ts INTEGER, text TEXT, src TEXT, active INTEGER DEFAULT 1, uses INTEGER DEFAULT 0, last_used INTEGER DEFAULT 0)');
+    /* شكل سجل الذاكرة الرسمي: المصدر والتاريخ والنوع ودرجة الثقة (وثيقة ليل 6.3) */
+    try { db.exec("ALTER TABLE mem ADD COLUMN source TEXT DEFAULT ''"); } catch (e) {}
+    try { db.exec("ALTER TABLE mem ADD COLUMN kind TEXT DEFAULT 'episodic'"); } catch (e) {}
+    try { db.exec('ALTER TABLE mem ADD COLUMN confidence REAL DEFAULT 1'); } catch (e) {}
+    db.exec('CREATE TABLE IF NOT EXISTS mem_vec (mem_id INTEGER PRIMARY KEY, dim INTEGER, v BLOB, ts INTEGER)');
+    memDb = db;
+  } catch (e) { memErr = String((e && e.message) || e); memDb = null; }
+  return memDb;
+}
+function memAdd(text, role, chat, source, kind) {
+  const db = memOpen();
+  if (!db || !text) return null;
+  const t = String(text).slice(0, 2000);
+  const st = db.prepare('INSERT INTO mem (ts, role, chat, text, source, kind) VALUES (?,?,?,?,?,?)');
+  const r = st.run(Date.now(), String(role || 'user'), String(chat || ''), t, String(source || (chat ? 'محادثة ' + chat : 'التطبيق')), String(kind || 'episodic'));
+  const id = Number(r.lastInsertRowid);
+  /* التضمين بيتم في الخلفية — لو المحرك مش موجود الذاكرة بتتخزن عادي والبحث النصي بيفضل شغال */
+  embedMem(id, t).catch(() => {});
+  return { id: id };
+}
+function memQuery(q, maxChars) {
+  const db = memOpen();
+  if (!db) return { items: [], chars: 0, err: memErr };
+  const cap = Math.max(120, Math.min(2000, Number(maxChars) || 600));
+  const terms = String(q || '').replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(w => w.length > 2).slice(0, 6);
+  let rows = [];
+  if (terms.length) {
+    try {
+      const expr = terms.map(t => '"' + t.replace(/"/g, '') + '"').join(' OR ');
+      rows = db.prepare('SELECT m.text, m.role, m.ts FROM mem_fts f JOIN mem m ON m.id = f.rowid WHERE mem_fts MATCH ? ORDER BY rank LIMIT 8').all(expr);
+    } catch (e) { rows = []; }
+  }
+  if (!rows.length) {
+    try { rows = db.prepare('SELECT text, role, ts FROM mem ORDER BY id DESC LIMIT 6').all(); } catch (e) { rows = []; }
+  }
+  const items = []; let used = 0;
+  for (const r of rows) {
+    const t = String(r.text || '').trim();
+    if (!t) continue;
+    if (used + t.length > cap) {
+      const room = cap - used;
+      if (room > 80) { items.push({ role: r.role, text: t.slice(0, room) }); used += room; }
+      break;
+    }
+    items.push({ role: r.role, text: t }); used += t.length;
+  }
+  return { items: items, chars: used, cap: cap };
+}
+/* ---------- محرك التضمين المحلي (Embeddings) — بيتحمّل عند الطلب بس ---------- */
+const EMB_PORT = Number(process.env.EMB_PORT || 8092);
+let emb = { proc: null, ready: false, starting: false, err: '', model: '', startedAt: 0 };
+
+function embModelPath() {
+  if (process.env.LEIL_EMB && fs.existsSync(process.env.LEIL_EMB)) return process.env.LEIL_EMB;
+  const dirs = [process.env.LEIL_MODELS, path.join(__dirname, 'models'), path.join(__dirname, '..', 'models'), path.join(process.env.HOME || '.', 'leil-models')].filter(Boolean);
+  const names = ['qwen3-emb-q8.gguf', 'Qwen3-Embedding-0.6B-Q8_0.gguf', 'multilingual-e5-small-q8_0.gguf'];
+  for (const d of dirs) for (const n of names) { const p = path.join(d, n); try { if (fs.existsSync(p)) return p; } catch (e) {} }
+  return '';
+}
+function embStatus() {
+  return { ready: !!emb.ready, starting: !!emb.starting, err: emb.err, model: emb.model ? path.basename(emb.model) : '',
+    port: EMB_PORT, vectors: memVecCount(), loadMs: emb.loadMs || 0 };
+}
+async function embEnsure() {
+  if (emb.ready) return true;
+  if (emb.starting) { for (let i = 0; i < 120 && emb.starting; i++) await sleep(500); return !!emb.ready; }
+  const model = embModelPath();
+  const bin = findLlamaServer();
+  if (!model) { emb.err = 'موديل التضمين مش موجود (Qwen3-Embedding أو multilingual-e5 في مجلد الموديلات)'; return false; }
+  if (!bin) { emb.err = 'llama-server مش موجود'; return false; }
+  emb = { proc: null, ready: false, starting: true, err: '', model: model, startedAt: Date.now(), loadMs: 0 };
+  const args = ['-m', model, '--embeddings', '--pooling', 'last', '--host', '127.0.0.1', '--port', String(EMB_PORT),
+    '-c', '512', '-b', '512', '-ub', '512', '-t', String(Math.max(1, Math.min(2, os.cpus().length))), '--no-ui'];
+  let errBuf = '';
+  try { emb.proc = spawn(bin, args, { cwd: path.dirname(bin), stdio: ['ignore', 'pipe', 'pipe'] }); }
+  catch (e) { emb.err = String(e.message || e); emb.starting = false; return false; }
+  emb.proc.stderr.on('data', d => { errBuf = (errBuf + d.toString()).slice(-1200); });
+  emb.proc.on('exit', () => { if (emb.proc) { emb.proc = null; emb.ready = false; emb.starting = false; } });
+  for (let i = 0; i < 90; i++) {
+    try { const r = await fetch('http://127.0.0.1:' + EMB_PORT + '/health'); if (r.ok) { emb.ready = true; emb.starting = false; emb.loadMs = Date.now() - emb.startedAt; return true; } } catch (e) {}
+    await sleep(500);
+  }
+  emb.starting = false; emb.err = 'محرك التضمين ماقامش: ' + errBuf.slice(-200);
+  try { emb.proc && emb.proc.kill('SIGTERM'); } catch (e) {}
+  emb.proc = null;
+  return false;
+}
+async function embedTexts(texts) {
+  if (!Array.isArray(texts) || !texts.length) return [];
+  if (!(await embEnsure())) return [];
+  const r = await fetch('http://127.0.0.1:' + EMB_PORT + '/v1/embeddings', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ input: texts.map(t => String(t).slice(0, 1500)), model: 'emb' })
+  });
+  if (!r.ok) { emb.err = 'HTTP ' + r.status; return []; }
+  const j = await r.json();
+  return (j.data || []).map(d => d.embedding);
+}
+function vecToBuf(a) { const f = Float32Array.from(a); return Buffer.from(f.buffer); }
+function bufToVec(b) { return new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4); }
+function cos(a, b) { let d = 0, na = 0, nb = 0; for (let i = 0; i < a.length; i++) { d += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; } return na && nb ? d / Math.sqrt(na * nb) : 0; }
+function memVecCount() { try { const db = memOpen(); return db ? Number(db.prepare('SELECT COUNT(*) c FROM mem_vec').get().c) : 0; } catch (e) { return 0; } }
+async function embedMem(id, text) {
+  const db = memOpen(); if (!db || !text) return false;
+  const v = (await embedTexts([text]))[0]; if (!v) return false;
+  try { db.prepare('INSERT OR REPLACE INTO mem_vec (mem_id, dim, v, ts) VALUES (?,?,?,?)').run(id, v.length, vecToBuf(v), Date.now()); return true; } catch (e) { return false; }
+}
+async function embedBackfill(limit) {
+  const db = memOpen(); if (!db) return { ok: false, err: memErr };
+  let rows = [];
+  try { rows = db.prepare('SELECT m.id, m.text FROM mem m LEFT JOIN mem_vec v ON v.mem_id = m.id WHERE v.mem_id IS NULL ORDER BY m.id DESC LIMIT ?').all(Math.max(1, Math.min(500, Number(limit) || 100))); } catch (e) { return { ok: false, err: String(e.message || e) }; }
+  if (!rows.length) return { ok: true, added: 0, vectors: memVecCount() };
+  const vs = await embedTexts(rows.map(r => r.text));
+  let added = 0;
+  for (let i = 0; i < rows.length && i < vs.length; i++) {
+    try { db.prepare('INSERT OR REPLACE INTO mem_vec (mem_id, dim, v, ts) VALUES (?,?,?,?)').run(rows[i].id, vs[i].length, vecToBuf(vs[i]), Date.now()); added++; } catch (e) {}
+  }
+  return { ok: true, added: added, vectors: memVecCount() };
+}
+/* ---------- مُرتّب النتائج (Reranker) — cross-encoder بيتحمّل عند الطلب وبيقفل لوحده بعد خمول ---------- */
+const RERANK_PORT = Number(process.env.RERANK_PORT || 8093);
+let rr = { proc: null, ready: false, starting: false, err: '', model: '', lastUse: 0, idleTimer: null, loadMs: 0 };
+function rerankModelPath() {
+  if (process.env.LEIL_RERANK && fs.existsSync(process.env.LEIL_RERANK)) return process.env.LEIL_RERANK;
+  const dirs = [process.env.LEIL_MODELS, path.join(__dirname, 'models'), path.join(__dirname, '..', 'models'), path.join(process.env.HOME || '.', 'leil-models')].filter(Boolean);
+  const names = ['bge-rerank-q4.gguf', 'bge-reranker-v2-m3-Q4_K_M.gguf', 'bge-reranker-v2-m3-Q8_0.gguf'];
+  for (const d of dirs) for (const n of names) { const p = path.join(d, n); try { if (fs.existsSync(p)) return p; } catch (e) {} }
+  return '';
+}
+function rerankStatus() { return { ready: !!rr.ready, model: rr.model ? path.basename(rr.model) : '', port: RERANK_PORT, err: rr.err, loadMs: rr.loadMs || 0 }; }
+function rerankStop() {
+  if (rr.proc) { try { rr.proc.kill('SIGTERM'); } catch (e) {} }
+  rr.proc = null; rr.ready = false; rr.starting = false;
+}
+function rerankScheduleIdle() {
+  try { if (rr.idleTimer) clearTimeout(rr.idleTimer); } catch (e) {}
+  rr.idleTimer = setTimeout(() => {
+    if (rr.ready && Date.now() - rr.lastUse > 4 * 60000) rerankStop(); else rerankScheduleIdle();
+  }, 60000);
+  try { if (rr.idleTimer.unref) rr.idleTimer.unref(); } catch (e) {}
+}
+async function rerankEnsure() {
+  if (rr.ready) { rr.lastUse = Date.now(); return true; }
+  if (rr.starting) { for (let i = 0; i < 120 && rr.starting; i++) await sleep(500); return !!rr.ready; }
+  const model = rerankModelPath(); const bin = findLlamaServer();
+  if (!model) { rr.err = 'موديل الترتيب مش موجود'; return false; }
+  if (!bin) { rr.err = 'llama-server مش موجود'; return false; }
+  rr = { proc: null, ready: false, starting: true, err: '', model: model, lastUse: Date.now(), idleTimer: null, loadMs: 0 };
+  const t0 = Date.now();
+  const args = ['-m', model, '--reranking', '--host', '127.0.0.1', '--port', String(RERANK_PORT),
+    '-c', '512', '-b', '512', '-ub', '512', '-t', String(Math.max(1, Math.min(2, os.cpus().length))), '--no-ui'];
+  let errBuf = '';
+  try { rr.proc = spawn(bin, args, { cwd: path.dirname(bin), stdio: ['ignore', 'pipe', 'pipe'] }); }
+  catch (e) { rr.err = String(e.message || e); rr.starting = false; return false; }
+  rr.proc.stderr.on('data', d => { errBuf = (errBuf + d.toString()).slice(-1200); });
+  rr.proc.on('exit', () => { if (rr.proc) { rr.proc = null; rr.ready = false; rr.starting = false; } });
+  for (let i = 0; i < 90; i++) {
+    try { const r = await fetch('http://127.0.0.1:' + RERANK_PORT + '/health'); if (r.ok) { rr.ready = true; rr.starting = false; rr.loadMs = Date.now() - t0; rerankScheduleIdle(); return true; } } catch (e) {}
+    await sleep(500);
+  }
+  rr.starting = false; rr.err = 'محرك الترتيب ماقامش: ' + errBuf.slice(-160);
+  rerankStop();
+  return false;
+}
+async function rerankScores(query, docs) {
+  if (!docs || docs.length < 2) return null;
+  if (!(await rerankEnsure())) return null;
+  rr.lastUse = Date.now();
+  try {
+    const r = await fetch('http://127.0.0.1:' + RERANK_PORT + '/v1/rerank', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'rerank', query: String(query || '').slice(0, 500), documents: docs.map(d => String(d).slice(0, 600)), top_n: docs.length })
+    });
+    if (!r.ok) { rr.err = 'HTTP ' + r.status; return null; }
+    const j = await r.json();
+    const out = (j.results || []).map(x => ({ index: x.index, score: Number(x.relevance_score) }));
+    return out.length === docs.length ? out : null;
+  } catch (e) { rr.err = String(e.message || e); return null; }
+}
+
+/* بحث هجين: نصي (FTS5) + دلالي (تضمين) ثم دمج وإزالة تكرار — وكل نتيجة بتيجي بمصدرها وتاريخها */
+async function memQueryHybrid(q, maxChars) {
+  const db = memOpen();
+  if (!db) return { items: [], chars: 0, err: memErr };
+  const cap = Math.max(120, Math.min(2000, Number(maxChars) || 600));
+  const byId = new Map();
+  const terms = String(q || '').replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(w => w.length > 2).slice(0, 6);
+  if (terms.length) {
+    try {
+      const expr = terms.map(t => '"' + t.replace(/"/g, '') + '"').join(' OR ');
+      const rows = db.prepare('SELECT m.id, m.text, m.role, m.ts, m.source, m.kind FROM mem_fts f JOIN mem m ON m.id = f.rowid WHERE mem_fts MATCH ? ORDER BY rank LIMIT 10').all(expr);
+      rows.forEach((r, i) => byId.set(r.id, { id: r.id, text: r.text, role: r.role, ts: r.ts, source: r.source || '', kind: r.kind || 'episodic', score: 0.6 - i * 0.03, how: 'نصي' }));
+    } catch (e) {}
+  }
+  /* الجزء الدلالي: بنشوف هل فيه vectors أصلاً — لو مفيش منحاولش نبنيها في الخلفية */
+  let qv = null;
+  try { if (memVecCount() > 0) qv = (await embedTexts([String(q || '')]))[0] || null; } catch (e) { qv = null; }
+  if (qv) {
+    try {
+      const rows = db.prepare('SELECT v.mem_id, v.v, m.text, m.role, m.ts, m.source, m.kind FROM mem_vec v JOIN mem m ON m.id = v.mem_id').all();
+      const raw = rows.map(r => ({ r: r, s: cos(qv, bufToVec(r.v)) })).sort((a, b) => b.s - a.s).slice(0, 10);
+      /* ترتيب نسبي: أقرب ذكرى بتاخد ١ — مفيش حد مطلق عشان الدرجات بتختلف من سؤال لسؤال */
+      const hi = raw.length ? raw[0].s : 0, lo = raw.length ? raw[raw.length - 1].s : 0;
+      for (const x of raw) {
+        const norm = hi > lo ? (x.s - lo) / (hi - lo) : 1;
+        const semScore = 0.2 + 0.45 * norm;
+        const prev = byId.get(x.r.mem_id);
+        const item = { id: x.r.mem_id, text: x.r.text, role: x.r.role, ts: x.r.ts, source: x.r.source || '', kind: x.r.kind || 'episodic', score: Math.round(semScore * 100) / 100, how: prev ? 'نصي+دلالي' : 'دلالي' };
+        if (!prev || item.score >= prev.score) byId.set(x.r.mem_id, item);
+      }
+    } catch (e) {}
+  }
+  let list = Array.from(byId.values()).sort((a, b) => b.score - a.score);
+  /* الترتيب النهائي بمُرتّب حقيقي (cross-encoder) لو متاح — بيصلّح حالات الشبه السطحي */
+  let reranked = false;
+  if (list.length > 1 && String(q || '').trim().length > 1) {
+    const cand = list.slice(0, 10);
+    const rs = await rerankScores(String(q || ''), cand.map(x => String(x.text || '')));
+    if (rs) {
+      const ordered = rs.slice().sort((a, b) => b.score - a.score).map(x => Object.assign({}, cand[x.index], { rr: Math.round(x.score * 100) / 100, how: (cand[x.index].how || '') + '+ترتيب' }));
+      list = ordered.concat(list.slice(10));
+      reranked = true;
+    }
+  }
+  if (!list.length) {
+    try { list = db.prepare('SELECT id, text, role, ts, source, kind FROM mem ORDER BY id DESC LIMIT 6').all().map(r => ({ id: r.id, text: r.text, role: r.role, ts: r.ts, source: r.source || '', kind: r.kind || 'episodic', score: 0, how: 'أحدث' })); } catch (e) { list = []; }
+  }
+  const items = []; let used = 0;
+  for (const r of list) {
+    const t = String(r.text || '').trim();
+    if (!t) continue;
+    const when = r.ts ? new Date(Number(r.ts)).toISOString().slice(0, 10) : '';
+    const head = { ts: r.ts, date: when, source: r.source, kind: r.kind, how: r.how, score: r.score, rr: r.rr, id: r.id, role: r.role };
+    if (used + t.length > cap) {
+      const room = cap - used;
+      if (room > 80) { items.push(Object.assign({ text: t.slice(0, room) }, head)); used += room; }
+      break;
+    }
+    items.push(Object.assign({ text: t }, head)); used += t.length;
+  }
+  return { items: items, chars: used, cap: cap, emb: embStatus(), reranked: reranked, rr: rerankStatus() };
+}
+
+function rulesList() {
+  const db = memOpen();
+  if (!db) return [];
+  try {
+    return db.prepare('SELECT id, ts, text, src, active, uses, last_used FROM rules ORDER BY uses DESC, ts DESC LIMIT 200').all()
+      .map(r => ({ id: r.id, ts: r.ts, right: r.text, source: r.src, active: !!r.active, uses: r.uses, lastUsed: r.last_used }));
+  } catch (e) { return []; }
+}
+function rulesSync(list) {
+  const db = memOpen();
+  if (!db) return { ok: false, err: memErr };
+  try {
+    db.exec('BEGIN');
+    db.exec('DELETE FROM rules');
+    const st = db.prepare('INSERT OR REPLACE INTO rules (id, ts, text, src, active, uses, last_used) VALUES (?,?,?,?,?,?,?)');
+    (Array.isArray(list) ? list : []).slice(0, 300).forEach(r => {
+      st.run(String(r.id || ('r' + Date.now())), Number(r.ts) || Date.now(), String(r.right || r.text || '').slice(0, 400),
+        String(r.source || ''), r.active === false ? 0 : 1, Number(r.uses) || 0, Number(r.lastUsed) || 0);
+    });
+    db.exec('COMMIT');
+    return { ok: true, count: rulesList().length };
+  } catch (e) { try { db.exec('ROLLBACK'); } catch (e2) {} return { ok: false, err: String(e.message || e) }; }
+}
+function memCount() {
+  const db = memOpen();
+  if (!db) return 0;
+  try { return db.prepare('SELECT COUNT(*) AS c FROM mem').get().c; } catch (e) { return 0; }
+}
+
+/* ---------- نسخ احتياطي متحقّق واستعادة (وثيقة ليل 6.5 / 14.1) ---------- */
+function memDbFile() { return process.env.LEIL_DB || path.join(__dirname, 'leil.db'); }
+function memBackupDir() { return path.join(path.dirname(memDbFile()), 'backups'); }
+function dbCheck(file) {
+  const { DatabaseSync } = require('node:sqlite');
+  let c = null;
+  try {
+    c = new DatabaseSync(file, { readOnly: true });
+    const ic = c.prepare('PRAGMA integrity_check').get();
+    const mem = c.prepare("SELECT COUNT(*) c FROM sqlite_master WHERE name='mem'").get().c ? c.prepare('SELECT COUNT(*) c FROM mem').get().c : 0;
+    const vec = c.prepare("SELECT COUNT(*) c FROM sqlite_master WHERE name='mem_vec'").get().c ? c.prepare('SELECT COUNT(*) c FROM mem_vec').get().c : 0;
+    return { ok: String(Object.values(ic)[0]) === 'ok', integrity: String(Object.values(ic)[0]), memories: mem, vectors: vec };
+  } catch (e) { return { ok: false, err: String(e.message || e) }; }
+  finally { try { c && c.close(); } catch (e) {} }
+}
+function memBackup() {
+  const db = memOpen();
+  if (!db) return { ok: false, err: memErr || 'الذاكرة مش مفتوحة' };
+  const dir = memBackupDir();
+  try { fs.mkdirSync(dir, { recursive: true }); } catch (e) { return { ok: false, err: 'مش قادر أعمل مجلد النسخ: ' + String(e.message || e) }; }
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 23) + '-' + crypto.randomBytes(2).toString('hex');
+  const dst = path.join(dir, 'leil-' + stamp + '.db');
+  try {
+    try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (e) {}
+    fs.copyFileSync(memDbFile(), dst);
+    const buf = fs.readFileSync(dst);
+    const sha = crypto.createHash('sha256').update(buf).digest('hex');
+    const chk = dbCheck(dst);
+    if (!chk.ok) return { ok: false, err: 'النسخة طلعت تالفة: ' + (chk.integrity || chk.err) };
+    return { ok: true, file: path.basename(dst), bytes: buf.length, sha256: sha, memories: chk.memories, vectors: chk.vectors, at: new Date().toISOString() };
+  } catch (e) { return { ok: false, err: String(e.message || e) }; }
+}
+function memBackupList() {
+  const dir = memBackupDir();
+  let names = [];
+  try { names = fs.readdirSync(dir).filter(n => /^leil-.*\.db$/.test(n)); } catch (e) { return []; }
+  return names.map(n => {
+    let st = null; try { st = fs.statSync(path.join(dir, n)); } catch (e) {}
+    return { file: n, bytes: st ? st.size : 0, at: st ? st.mtime.toISOString() : '' };
+  }).sort((a, b) => (a.at < b.at ? 1 : -1)).slice(0, 20);
+}
+function memRestore(name) {
+  const safe = path.basename(String(name || ''));
+  if (!/^leil-.*\.db$/.test(safe)) return { ok: false, err: 'اسم ملف غير مسموح' };
+  const src = path.join(memBackupDir(), safe);
+  if (!fs.existsSync(src)) return { ok: false, err: 'النسخة مش موجودة' };
+  const chk = dbCheck(src);
+  if (!chk.ok) return { ok: false, err: 'النسخة تالفة — الاستعادة اترفضت (' + (chk.integrity || chk.err) + ')' };
+  const before = memCount();
+  try {
+    /* بناخد صورة من الملف المطلوب الأول (ممكن النسخة الأمان تتكتب بنفس الاسم) */
+    const tmp = path.join(memBackupDir(), '.restore-' + crypto.randomBytes(4).toString('hex') + '.db');
+    fs.copyFileSync(src, tmp);
+    const safety = memBackup();
+    try { if (memDb) { memDb.close(); memDb = null; } } catch (e) {}
+    try { fs.unlinkSync(memDbFile() + '-wal'); } catch (e) {}
+    try { fs.unlinkSync(memDbFile() + '-shm'); } catch (e) {}
+    fs.copyFileSync(tmp, memDbFile());
+    try { fs.unlinkSync(tmp); } catch (e) {}
+    const after = memOpen();
+    const now = after ? after.prepare('SELECT COUNT(*) c FROM mem').get().c : 0;
+    return { ok: !!after && now === chk.memories, restoredFrom: safe, memories: now, expected: chk.memories, before: before, safety: safety && safety.file || '', err: after ? '' : (memErr || 'مش قادر أفتح الذاكرة بعد الاستعادة') };
+  } catch (e) { try { memOpen(); } catch (x) {} return { ok: false, err: String(e.message || e) }; }
+}
+
+/* ---------- تنزيل الموديلات: يستكمل لو النت قطع + تحقق SHA-256 ---------- */
+const MODELS_DIR = process.env.LEIL_MODELS || path.join(__dirname, 'models');
+const DL_HOSTS = new Set(['huggingface.co', 'www.huggingface.co', 'cdn-lfs.huggingface.co', 'cdn-lfs-us-1.hf.co', 'cdn-lfs-eu-1.hf.co', 'hf.co']);
+const STATE_FILE = process.env.LEIL_STATE || path.join(__dirname, 'leil-state.json');
+function readState() { try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) || {}; } catch (e) { return {}; } }
+function writeState(patch) { const s = Object.assign(readState(), patch || {}); try { fs.writeFileSync(STATE_FILE, JSON.stringify(s, null, 2)); } catch (e) {} return s; }
+function diskFreeGB(dir) {
+  try { const d = (dir && fs.existsSync(dir)) ? dir : __dirname; const s = fs.statfsSync(d); return Math.round(s.bavail * s.bsize / 1073741824 * 10) / 10; } catch (e) { return null; }
+}
+function modelFiles() {
+  try {
+    const out = [];
+    for (const f of fs.readdirSync(MODELS_DIR)) {
+      if (!/\.gguf(\.part)?$/i.test(f)) continue;
+      let size = 0; try { size = fs.statSync(path.join(MODELS_DIR, f)).size; } catch (e) {}
+      out.push({ name: f.replace(/\.part$/i, ''), size: size, part: /\.part$/i.test(f) });
+    }
+    /* لو فيه ملف مكتمل و.part لنفس الاسم، المكتمل هو اللي يهم */
+    const done = new Set(out.filter(x => !x.part).map(x => x.name));
+    return out.filter(x => !x.part || !done.has(x.name)).sort((a, b) => b.size - a.size);
+  } catch (e) { return []; }
+}
+function dlBlank() {
+  return { active: false, paused: false, cancelled: false, phase: 'idle', url: '', name: '', dest: '', part: '',
+    received: 0, total: 0, expect: 0, sha256: '', attempts: 0, err: '', hint: '', speedBps: 0, etaSec: null,
+    resumedFrom: 0, verifyPct: 0, startedAt: 0, endedAt: 0, req: null, tick: null, retry: null, stream: null };
+}
+let dl = dlBlank();
+function dlFriendly(code, msg) {
+  const s = String(code || '') + ' ' + String(msg || '');
+  if (/ENOSPC/i.test(s)) return ['الجهاز مفيش فيه مساحة كفاية', 'فضّي مساحة على الديسك (الموديل محتاج قد حجمه) وجرّب «كمّل التحميل» — اللي نزل محفوظ.'];
+  if (/ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH/i.test(s)) return ['النت واقف أو السيرفر مش متاح', 'اتأكد من النت وجرّب «كمّل التحميل». اللي نزل محفوظ وهيكمل من نفس المكان.'];
+  if (/ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|ECONNREFUSED|network|aborted/i.test(s)) return ['النت قطع في نص التحميل', 'اللي نزل محفوظ. دوس «كمّل التحميل» وهيكمل من نفس المكان.'];
+  if (/HTTP 403/.test(s)) return ['السيرفر رفض التحميل (403)', 'جرّب «كمّل التحميل» بعد شوية. لو فضل يرفض، اختار موديل تاني.'];
+  if (/HTTP 404/.test(s)) return ['الملف مش موجود على السيرفر (404)', 'المشكلة مش عندك — الملف اتشال من المصدر. اختار موديل تاني.'];
+  if (/HTTP 5\d\d/.test(s)) return ['السيرفر عنده مشكلة مؤقتة', 'استنى دقيقة وجرّب «كمّل التحميل».'];
+  if (/sha256|sha|checksum/i.test(s)) return ['الملف نزل ناقص أو متغيّر', 'مسحت الملف الناقص. جرّب تنزّله تاني — التحقق اتمنع عشان موديل تالف مايتشغّلش.'];
+  if (/size/i.test(s)) return ['الملف نزل ناقص', 'هنكمّل من اللي نزل ونعيد التحقق.'];
+  return ['التحميل وقف', String(msg || '').slice(0, 160) || 'جرّب «كمّل التحميل».'];
+}
+function dlStatus() {
+  const total = dl.total || dl.expect || 0;
+  const pct = total ? Math.min(100, Math.round(dl.received / total * 1000) / 10) : 0;
+  return { active: !!dl.active, paused: !!dl.paused, phase: dl.phase, name: dl.name, received: dl.received, total: total,
+    expect: dl.expect, percent: pct, speedBps: Math.round(dl.speedBps || 0), etaSec: dl.etaSec, attempts: dl.attempts,
+    err: dl.err, hint: dl.hint, resumedFrom: dl.resumedFrom, verifyPct: dl.verifyPct, done: dl.phase === 'done',
+    hasPart: !!(dl.part && fs.existsSync(dl.part)), diskFreeGB: diskFreeGB(MODELS_DIR), startedAt: dl.startedAt };
+}
+function dlClearTimers() {
+  if (dl.tick) { clearInterval(dl.tick); dl.tick = null; }
+  if (dl.retry) { clearTimeout(dl.retry); dl.retry = null; }
+}
+function dlStopReq() { try { if (dl.req) dl.req.destroy(); } catch (e) {} dl.req = null; try { if (dl.stream) dl.stream.destroy(); } catch (e) {} dl.stream = null; }
+function dlStart(url, name, sha256, bytes) {
+  if (dl.active) return Object.assign(dlStatus(), { error: 'فيه تحميل شغال بالفعل' });
+  let u; try { u = new URL(String(url || '')); } catch (e) { return { error: 'لينك التحميل مش صحيح' }; }
+  if (u.protocol !== 'https:' || !DL_HOSTS.has(u.hostname)) return { error: 'التحميل مسموح من HuggingFace بس' };
+  const nm = path.basename(String(name || path.basename(u.pathname)));
+  if (!/\.gguf$/i.test(nm)) return { error: 'الملف لازم يكون .gguf' };
+  try { if (!fs.existsSync(MODELS_DIR)) fs.mkdirSync(MODELS_DIR, { recursive: true }); } catch (e) { return { error: 'مش قادر أعمل مجلد الموديلات: ' + String(e.message || e) }; }
+  const dest = path.join(MODELS_DIR, nm);
+  const expect = Number(bytes) || 0;
+  const free = diskFreeGB(MODELS_DIR);
+  if (free !== null && expect && free < (expect / 1073741824) * 1.05) {
+    return { error: 'المساحة مش كفاية: الموديل محتاج ' + Math.round(expect / 1073741824 * 10) / 10 + ' جيجا والفاضي عندك ' + free + ' جيجا' };
+  }
+  const prev = dl;
+  dl = dlBlank();
+  dl.url = u.href; dl.name = nm; dl.dest = dest; dl.part = dest + '.part';
+  dl.sha256 = String(sha256 || ''); dl.expect = expect;
+  dl.phase = 'connecting'; dl.active = true; dl.startedAt = Date.now();
+  if (prev && prev.part === dl.part && prev.received) dl.resumedFrom = prev.received;
+  writeState({ lastModel: nm });
+  dlRun();
+  return dlStatus();
+}
+function dlRequest(url, headers, redirects) {
+  return new Promise((resolve, reject) => {
+    let u; try { u = new URL(url); } catch (e) { return reject(Object.assign(new Error('لينك غلط'), { code: 'BADURL' })); }
+    const mod = u.protocol === 'https:' ? require('https') : require('http');
+    const req = mod.get(u, { headers: headers }, res => {
+      const st = res.statusCode || 0;
+      if ([301, 302, 303, 307, 308].includes(st) && res.headers.location && redirects > 0) {
+        res.resume();
+        const next = new URL(res.headers.location, u).href;
+        return dlRequest(next, headers, redirects - 1).then(resolve, reject);
+      }
+      resolve({ res: res, status: st });
+    });
+    req.on('error', e => reject(e));
+    req.setTimeout(45000, () => { req.destroy(Object.assign(new Error('السيرفر مردّش'), { code: 'ETIMEDOUT' })); });
+    dl.req = req;
+  });
+}
+async function dlRun() {
+  if (dl.cancelled || !dl.active) return;
+  dlClearTimers();
+  let resumeFrom = 0;
+  try { resumeFrom = fs.existsSync(dl.part) ? fs.statSync(dl.part).size : 0; } catch (e) { resumeFrom = 0; }
+  if (dl.expect && resumeFrom > dl.expect) { try { fs.unlinkSync(dl.part); } catch (e) {} resumeFrom = 0; }
+  if (dl.expect && resumeFrom === dl.expect) return dlFinish();
+  dl.resumedFrom = resumeFrom;
+  dl.received = resumeFrom;
+  dl.phase = resumeFrom ? 'resuming' : 'downloading';
+  dl.err = ''; dl.hint = '';
+  const headers = { 'User-Agent': 'leil-bridge/1', 'Accept': '*/*' };
+  if (resumeFrom) headers['Range'] = 'bytes=' + resumeFrom + '-';
+  let got;
+  try { got = await dlRequest(dl.url, headers, 6); }
+  catch (e) { return dlFail(e.code || 'NET', e.message, true); }
+  const res = got.res;
+  if (got.status === 416) {
+    /* السيرفر بيقول مفيش حاجة بعد اللي عندنا: يا إما خلصنا، يا إما الملف عنده أصغر */
+    res.resume();
+    let sz = 0; try { sz = fs.statSync(dl.part).size; } catch (e) {}
+    if (dl.expect && sz >= dl.expect) return dlFinish();
+    try { fs.unlinkSync(dl.part); } catch (e) {}
+    return dlRun();
+  }
+  if (got.status !== 200 && got.status !== 206) {
+    res.resume();
+    return dlFail('HTTP ' + got.status, 'HTTP ' + got.status, got.status >= 500 || got.status === 429);
+  }
+  const len = parseInt(res.headers['content-length'] || '0', 10);
+  const append = got.status === 206 && resumeFrom > 0;
+  if (!append && resumeFrom > 0) { resumeFrom = 0; dl.resumedFrom = 0; dl.received = 0; }
+  dl.total = (append && len ? resumeFrom + len : (len || dl.expect || 0));
+  if (!dl.total && dl.expect) dl.total = dl.expect;
+  dl.stream = fs.createWriteStream(dl.part, { flags: append ? 'a' : 'w' });
+  let lastB = dl.received, lastT = Date.now();
+  dl.tick = setInterval(() => {
+    const now = Date.now(), dt = (now - lastT) / 1000;
+    if (dt > 0.4) {
+      const inst = Math.max(0, (dl.received - lastB) / dt);
+      dl.speedBps = dl.speedBps ? Math.round(dl.speedBps * 0.6 + inst * 0.4) : inst;
+      const left = (dl.total || 0) - dl.received;
+      dl.etaSec = dl.speedBps > 20000 && left > 0 ? Math.round(left / dl.speedBps) : null;
+      lastB = dl.received; lastT = now;
+    }
+  }, 500);
+  res.on('data', c => { dl.received += c.length; });
+  res.on('error', e => { dlFail(e.code || 'NET', e.message, true); });
+  dl.stream.on('error', e => { dlFail(e.code || 'DISK', e.message, /ENOSPC/.test(String(e.code || e.message)) ? false : true); });
+  res.pipe(dl.stream);
+  dl.stream.on('finish', () => {
+    dlClearTimers();
+    if (!dl.active || dl.cancelled) return;
+    let sz = 0; try { sz = fs.statSync(dl.part).size; } catch (e) {}
+    if (dl.expect && sz < dl.expect) return dlFail('size', 'نزل ' + sz + ' من ' + dl.expect, true);
+    if (dl.expect && sz > dl.expect) { try { fs.unlinkSync(dl.part); } catch (e) {} return dlFail('size', 'الملف أكبر من المتوقع', true); }
+    dlFinish();
+  });
+}
+async function dlFinish() {
+  dlClearTimers();
+  dl.active = false;
+  let sz = 0; try { sz = fs.statSync(dl.part).size; } catch (e) { sz = 0; }
+  if (!sz) { dl.phase = 'error'; dl.err = 'الملف فاضي'; dl.hint = 'جرّب تنزّله تاني.'; return; }
+  dl.received = sz; dl.total = dl.total || dl.expect || sz;
+  if (dl.sha256) {
+    dl.phase = 'verifying'; dl.verifyPct = 0;
+    try {
+      const got = await hashFile(dl.part, p => { dl.verifyPct = Math.round(p * 100); });
+      if (String(got).toLowerCase() !== String(dl.sha256).toLowerCase()) {
+        try { fs.unlinkSync(dl.part); } catch (e) {}
+        dl.phase = 'error'; dl.errCode = 'sha';
+        const f = dlFriendly('sha256', ''); dl.err = f[0]; dl.hint = f[1];
+        dl.verifyPct = 0; dl.received = 0; dl.resumedFrom = 0;
+        return;
+      }
+    } catch (e) { dl.phase = 'error'; dl.err = 'مش قادر أتحقق من الملف'; dl.hint = String(e.message || e); return; }
+  }
+  try { fs.renameSync(dl.part, dl.dest); } catch (e) { try { fs.copyFileSync(dl.part, dl.dest); fs.unlinkSync(dl.part); } catch (e2) { dl.phase = 'error'; dl.err = 'مش قادر أحفظ الملف'; dl.hint = String(e2.message || e2); return; } }
+  dl.phase = 'done'; dl.endedAt = Date.now(); dl.verifyPct = 100;
+  writeState({ lastModel: dl.name, lastDoneAt: Date.now() });
+}
+function hashFile(file, onPct) {
+  return new Promise((resolve, reject) => {
+    const h = crypto.createHash('sha256');
+    const st = fs.statSync(file);
+    let done = 0;
+    const rs = fs.createReadStream(file, { highWaterMark: 1 << 20 });
+    rs.on('data', c => { h.update(c); done += c.length; if (onPct && st.size) onPct(done / st.size); });
+    rs.on('error', reject);
+    rs.on('end', () => resolve(h.digest('hex')));
+  });
+}
+function dlFail(code, msg, retriable) {
+  dlClearTimers();
+  dlStopReq();
+  dl.errCode = String(code || '');
+  const f = dlFriendly(code, msg);
+  dl.err = f[0]; dl.hint = f[1];
+  if (dl.cancelled) { dl.active = false; dl.phase = 'idle'; return; }
+  if (dl.paused) { dl.active = false; dl.phase = 'paused'; return; }
+  if (retriable && dl.attempts < 3) {
+    dl.attempts++;
+    dl.phase = 'retrying';
+    const wait = [1500, 4000, 9000][Math.min(2, dl.attempts - 1)];
+    dl.retry = setTimeout(() => { if (dl.active && !dl.cancelled && !dl.paused) dlRun(); }, wait);
+    return;
+  }
+  dl.active = false; dl.phase = 'error';
+}
+function dlPause() { if (!dl.active) return dlStatus(); dl.paused = true; dlStopReq(); dlClearTimers(); dl.active = false; dl.phase = 'paused'; return dlStatus(); }
+function dlResume() {
+  if (dl.active) return dlStatus();
+  if (!dl.part || !fs.existsSync(dl.part)) { dl.phase = 'error'; dl.err = 'مفيش جزء نازل نكمل منه'; dl.hint = 'ابدأ التحميل من الأول.'; return dlStatus(); }
+  dl.cancelled = false; dl.paused = false; dl.active = true; dl.attempts = 0; dl.err = ''; dl.hint = ''; dl.phase = 'resuming';
+  dlRun();
+  return dlStatus();
+}
+function dlCancel() {
+  dl.cancelled = true; dl.paused = false;
+  dlStopReq(); dlClearTimers();
+  try { if (dl.part && fs.existsSync(dl.part)) fs.unlinkSync(dl.part); } catch (e) {}
+  const nm = dl.name;
+  dl.active = false; dl.phase = 'idle'; dl.received = 0; dl.total = 0; dl.resumedFrom = 0; dl.err = ''; dl.hint = '';
+  return Object.assign(dlStatus(), { cancelled: true, name: nm });
+}
+
+async function handle(req, res) {
+  const u = new URL(req.url, 'http://localhost');
+  /* وحدة الميديا: بترجّع true لو المسار بتاعها (/api/media*) */
+  try { if (media.handle(req, res, u, { tokenOk })) return; } catch (e) { try { console.error('MEDIAFAIL ' + (e && e.message)); } catch (x) {} }
+  if (u.pathname.startsWith('/api/llm') && u.pathname !== '/api/llm/chat') {
+    const bin = findLlama(), model = findGguf();
+    const j = (o, c) => { res.writeHead(c || 200, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' }); res.end(JSON.stringify(o)); };
+    if (u.searchParams.has('sys')) return j(sysInfo());
+    if (u.searchParams.has('mem')) return j({ count: memCount(), err: memErr });
+    const srvBin = findLlamaServer();
+    if (u.searchParams.has('ping')) return j({ available: !!(srvBin || bin), bin: bin || null, serverBin: srvBin || null, hasModel: !!model, model: model || null, backend: srvBin ? 'native' : 'none', platform: process.platform, sys: sysInfo(),
+      server: llmStatus(), memCount: memCount(), rulesCount: rulesList().length,
+      models: modelFiles().filter(x => !x.part).map(x => x.name), modelFiles: modelFiles(),
+      diskFreeGB: diskFreeGB(MODELS_DIR), download: dlStatus(), state: readState() });
+    const mutating = ['start', 'stop', 'dlstart', 'download', 'dlpause', 'dlresume', 'dlcancel', 'cancel', 'default'].some(k => u.searchParams.has(k));
+    if (mutating && !tokenOk(req)) return j({ error: 'token' }, 403);
+    if (u.searchParams.has('start')) { const m = u.searchParams.get('model'); const g = m ? path.join(MODELS_DIR, path.basename(m)) : findGguf(); return j(await startServer(g)); }
+    if (u.searchParams.has('stop')) { stopServer(); return j({ stopped: true }); }
+    if (u.searchParams.has('dlstatus') || u.searchParams.has('status')) return j(dlStatus());
+    if (u.searchParams.has('dlstart') || u.searchParams.has('download')) {
+      const url = u.searchParams.get('dlstart') || u.searchParams.get('download');
+      return j(dlStart(url, u.searchParams.get('name'), u.searchParams.get('sha256'), u.searchParams.get('bytes')));
+    }
+    if (u.searchParams.has('dlpause')) return j(dlPause());
+    if (u.searchParams.has('dlresume')) return j(dlResume());
+    if (u.searchParams.has('dlcancel') || u.searchParams.has('cancel')) return j(dlCancel());
+    if (u.searchParams.has('models')) return j({ models: modelFiles().filter(x => !x.part).map(x => x.name), files: modelFiles() });
+    if (u.searchParams.has('default')) { if (u.searchParams.get('model')) writeState({ defaultModel: path.basename(u.searchParams.get('model')) }); return j(readState()); }
+    if (!bin || !model) return j({ error: 'llama.cpp مش متسطّب أو مفيش موديل .gguf في مجلد models', bin, model }, 200);
+    try { const r = await llamaRun(bin, model, u.searchParams.get('prompt') || 'Say OK'); return j(r); }
+    catch (e) { return j({ error: String(e.message || e) }, 200); }
+  }
+  if (u.pathname === '/api/llm/chat' && req.method === 'POST') {
+    const cors = Object.assign(corsFor(req), { 'Access-Control-Allow-Headers': 'Content-Type, X-Leil-Token', 'Access-Control-Allow-Methods': 'POST, OPTIONS' });
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    if (!tokenOk(req)) { res.writeHead(403, Object.assign({ 'Content-Type': 'application/json' }, cors)); return res.end(JSON.stringify({ error: 'token' })); }
+    let raw = '';
+    req.on('data', c => { raw += c; if (raw.length > 4e6) req.destroy(); });
+    req.on('end', async () => {
+      let body = {}; try { body = JSON.parse(raw || '{}'); } catch (e) {}
+      const modelPath = body.model ? path.join(MODELS_DIR, path.basename(body.model)) : findGguf();
+      const st = await startServer(modelPath);
+      if (!st.ready) {
+        res.writeHead(200, Object.assign({ 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive' }, cors));
+        res.write('data: ' + JSON.stringify({ error: st.err || 'llama-server مش جاهز' }) + '\n\n');
+        return res.end();
+      }
+      const payload = {
+        model: 'local',
+        messages: Array.isArray(body.messages) ? body.messages : [],
+        max_tokens: Math.max(32, Math.min(4096, body.max_tokens || 600)),
+        temperature: typeof body.temperature === 'number' ? body.temperature : 0.7,
+        top_p: typeof body.top_p === 'number' ? body.top_p : 0.9,
+        repeat_penalty: typeof body.repeat_penalty === 'number' ? body.repeat_penalty : 1.1,
+        stream: true,
+        stream_options: { include_usage: true }
+      };
+      if (body.stop) payload.stop = body.stop;
+      /* خيارات القالب (مستوى تفكير Jais وغيره) لازم تعدّي للمحرك زي ما هي */
+      if (body.chat_template_kwargs && typeof body.chat_template_kwargs === 'object') payload.chat_template_kwargs = body.chat_template_kwargs;
+      if (body.reasoning_effort) payload.reasoning_effort = body.reasoning_effort;
+      res.writeHead(200, Object.assign({ 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' }, cors));
+      try {
+        const up = await fetch('http://127.0.0.1:' + LLM_PORT + '/v1/chat/completions', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+        });
+        if (!up.ok || !up.body) {
+          const t = await up.text().catch(() => '');
+          res.write('data: ' + JSON.stringify({ error: 'llama-server HTTP ' + up.status + ' ' + t.slice(0, 200) }) + '\n\n');
+          return res.end();
+        }
+        const reader = up.body.getReader();
+        const dec = new TextDecoder();
+        while (true) {
+          const r2 = await reader.read();
+          if (r2.done) break;
+          res.write(dec.decode(r2.value, { stream: true }));
+        }
+        res.end();
+      } catch (e) {
+        res.write('data: ' + JSON.stringify({ error: String(e.message || e) }) + '\n\n');
+        res.end();
+      }
+    });
+    return;
+  }
+  if (u.pathname === '/api/run' && req.method === 'POST') {
+    const cors = Object.assign(corsFor(req), { 'Access-Control-Allow-Headers': 'Content-Type, X-Leil-Token', 'Access-Control-Allow-Methods': 'POST, OPTIONS' });
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    const jj = (o, c) => { res.writeHead(c || 200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors)); res.end(JSON.stringify(o)); };
+    if (!tokenOk(req)) return jj({ error: 'token' }, 403);
+    let raw = '';
+    req.on('data', c => { raw += c; if (raw.length > 200000) req.destroy(); });
+    req.on('end', () => {
+      let b = {}; try { b = JSON.parse(raw || '{}'); } catch (e) {}
+      const code = String(b.code || '');
+      if (!code.trim()) return jj({ error: 'مفيش كود' }, 400);
+      if (code.length > 20000) return jj({ error: 'الكود طويل (أكبر من ٢٠ ألف حرف)' }, 400);
+      const lang = b.lang === 'python' ? 'python' : 'js';
+      const bin = lang === 'python' ? (process.env.PYTHON_BIN || 'python3') : process.execPath;
+      const args = lang === 'python' ? ['-c', code] : ['-e', code];
+      const t0 = Date.now();
+      let out = '', err = '', killed = false;
+      let p;
+      try { p = spawn(bin, args, { cwd: process.env.LEIL_FS_ROOT || path.join(__dirname, 'workspace'), stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: 'C.UTF-8' } }); }
+      catch (e) { return jj({ ok: false, error: 'مش قادر أشغّل ' + bin + ': ' + String(e.message || e) }); }
+      const cap = v => v.length > 20000 ? v.slice(0, 20000) + '\n…(اتقطع)' : v;
+      p.stdout.on('data', d => { out = cap(out + d.toString()); });
+      p.stderr.on('data', d => { err = cap(err + d.toString()); });
+      const timer = setTimeout(() => { killed = true; try { p.kill('SIGKILL'); } catch (e) {} }, Number(process.env.RUN_TIMEOUT_MS || 10000));
+      p.on('close', code2 => {
+        clearTimeout(timer);
+        jj({ ok: code2 === 0, exit: code2, ms: Date.now() - t0, stdout: out, stderr: err, timeout: killed, lang: lang });
+      });
+      p.on('error', e => { clearTimeout(timer); jj({ ok: false, error: String(e.message || e) }); });
+    });
+    return;
+  }
+  if (u.pathname === '/api/fs') {
+    const cors = Object.assign(corsFor(req), { 'Access-Control-Allow-Headers': 'Content-Type, X-Leil-Token', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' });
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    const jj = (o, c) => { res.writeHead(c || 200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors)); res.end(JSON.stringify(o)); };
+    if (!tokenOk(req)) return jj({ error: 'token' }, 403);
+    /* كل الملفات جوه مجلد واحد محدد — مفيش وصول لأي مكان تاني على الجهاز */
+    const ROOTFS = process.env.LEIL_FS_ROOT || path.join(__dirname, 'workspace');
+    const safe = rel => {
+      const abs = path.resolve(ROOTFS, String(rel || '.'));
+      return abs === ROOTFS || abs.startsWith(ROOTFS + path.sep) ? abs : null;
+    };
+    if (!fs.existsSync(ROOTFS)) { try { fs.mkdirSync(ROOTFS, { recursive: true }); } catch (e) {} }
+    const op = u.searchParams.get('op') || 'list';
+    const rel = u.searchParams.get('path') || '.';
+    const abs = safe(rel);
+    if (!abs) return jj({ error: 'المسار بره المجلد المسموح' }, 400);
+    try {
+      if (op === 'list') {
+        const items = fs.readdirSync(abs, { withFileTypes: true }).slice(0, 300).map(d => {
+          let size = 0; try { size = d.isFile() ? fs.statSync(path.join(abs, d.name)).size : 0; } catch (e) {}
+          return { name: d.name, dir: d.isDirectory(), size: size };
+        });
+        return jj({ root: ROOTFS, path: path.relative(ROOTFS, abs) || '.', items: items });
+      }
+      if (op === 'read') {
+        const st = fs.statSync(abs);
+        if (st.size > 2e6) return jj({ error: 'الملف كبير (أكبر من ٢ ميجا) — اقرأه من مكان تاني' }, 400);
+        return jj({ path: path.relative(ROOTFS, abs), text: fs.readFileSync(abs, 'utf8') });
+      }
+      if (op === 'search') {
+        const q = String(u.searchParams.get('q') || '');
+        if (q.length < 2) return jj({ error: 'اكتب كلمة أدور عليها' }, 400);
+        const hits = [];
+        const walk = (dir, depth) => {
+          if (depth > 4 || hits.length > 80) return;
+          for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+            const p2 = path.join(dir, d.name);
+            if (d.isDirectory()) { if (d.name !== 'node_modules' && d.name[0] !== '.') walk(p2, depth + 1); continue; }
+            if (!/\.(txt|md|json|js|py|csv|html|css|log)$/i.test(d.name)) continue;
+            try {
+              const t = fs.readFileSync(p2, 'utf8');
+              const i = t.toLowerCase().indexOf(q.toLowerCase());
+              if (i >= 0) hits.push({ file: path.relative(ROOTFS, p2), line: t.slice(0, i).split('\n').length, snippet: t.slice(Math.max(0, i - 60), i + 120).replace(/\s+/g, ' ') });
+            } catch (e) {}
+            if (hits.length > 80) return;
+          }
+        };
+        walk(abs, 0);
+        return jj({ q: q, hits: hits });
+      }
+      if (op === 'write') {
+        let raw = '';
+        req.on('data', c => { raw += c; if (raw.length > 2e6) req.destroy(); });
+        req.on('end', () => {
+          let b = {}; try { b = JSON.parse(raw || '{}'); } catch (e) {}
+          const target = safe(b.path || '');
+          if (!target) return jj({ error: 'المسار بره المجلد المسموح' }, 400);
+          try {
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.writeFileSync(target, String(b.text || ''), 'utf8');
+            return jj({ ok: true, path: path.relative(ROOTFS, target), bytes: Buffer.byteLength(String(b.text || '')) });
+          } catch (e) { return jj({ ok: false, error: String(e.message || e) }, 400); }
+        });
+        return;
+      }
+      return jj({ error: 'op غير معروف' }, 400);
+    } catch (e) { return jj({ error: String(e.message || e) }, 400); }
+  }
+  if (u.pathname === '/api/rules') {
+    const cors = Object.assign(corsFor(req), { 'Access-Control-Allow-Headers': 'Content-Type, X-Leil-Token', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' });
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    const jj = (o, c) => { res.writeHead(c || 200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors)); res.end(JSON.stringify(o)); };
+    if (!tokenOk(req)) return jj({ error: 'token' }, 403);
+    if (req.method === 'GET') return jj({ rules: rulesList(), err: memErr });
+    let raw = '';
+    req.on('data', c => { raw += c; if (raw.length > 400000) req.destroy(); });
+    req.on('end', () => {
+      let b = {}; try { b = JSON.parse(raw || '{}'); } catch (e) {}
+      if (b.op === 'sync') return jj(rulesSync(b.rules));
+      return jj({ ok: false, err: 'op غير معروف' }, 400);
+    });
+    return;
+  }
+  if (u.pathname === '/api/mem') {
+    const cors = Object.assign(corsFor(req), { 'Access-Control-Allow-Headers': 'Content-Type, X-Leil-Token', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' });
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    const jj = (o, c) => { res.writeHead(c || 200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors)); res.end(JSON.stringify(o)); };
+    if (!tokenOk(req)) return jj({ error: 'token' }, 403);
+    if (req.method === 'GET') {
+      if (u.searchParams.has('emb')) return jj({ emb: embStatus(), count: memCount() });
+      if (u.searchParams.has('backups')) return jj({ backups: memBackupList(), dir: memBackupDir() });
+      const q = u.searchParams.get('q') || '';
+      const max = u.searchParams.get('max') || 600;
+      return memQueryHybrid(q, max).then(r => { r.count = memCount(); jj(r); }).catch(e => jj({ items: [], chars: 0, err: String(e.message || e) }));
+    }
+    let raw = '';
+    req.on('data', c => { raw += c; if (raw.length > 200000) req.destroy(); });
+    req.on('end', () => {
+      let b = {}; try { b = JSON.parse(raw || '{}'); } catch (e) {}
+      if (b.op === 'del') {
+        try { const db = memOpen(); db.prepare('DELETE FROM mem WHERE id = ?').run(Number(b.id)); return jj({ ok: true, count: memCount() }); } catch (e) { return jj({ ok: false, err: String(e.message || e) }); }
+      }
+      if (b.op === 'backup') return jj(memBackup());
+      if (b.op === 'restore') return jj(memRestore(b.file));
+      if (b.op === 'embed-backfill') return embedBackfill(b.limit).then(jj).catch(e => jj({ ok: false, err: String(e.message || e) }));
+      const r = memAdd(b.text, b.role, b.chat, b.source, b.kind);
+      return jj({ ok: !!r, id: r && r.id, count: memCount(), err: memErr || '' });
+    });
+    return;
+  }
+  if (u.pathname === '/api/proxy') {
+    const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Allow-Methods': 'POST, OPTIONS' };
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    if (req.method !== 'POST') { res.writeHead(405, cors); return res.end('{}'); }
+    let raw = '';
+    req.on('data', c => { raw += c; if (raw.length > 2e6) req.destroy(); });
+    req.on('end', async () => {
+      try {
+        const j = JSON.parse(raw || '{}');
+        const target = new URL(String(j.url || ''));
+        if (target.protocol !== 'https:' || !PROXY_HOSTS.has(target.hostname)) {
+          res.writeHead(403, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors));
+          return res.end(JSON.stringify({ error: 'المزوّد ده مش مسموح في البروكسي' }));
+        }
+        const method = (j.method || 'POST').toUpperCase();
+        const r = await fetch(target, { method, headers: Object.assign({ 'Content-Type': 'application/json' }, j.headers || {}),
+          body: method === 'GET' ? undefined : JSON.stringify(j.body || {}) });
+        const txt = await r.text();
+        res.writeHead(r.status, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors));
+        res.end(txt);
+      } catch (e) {
+        res.writeHead(500, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors));
+        res.end(JSON.stringify({ error: String(e.message || e) }));
+      }
+    });
+    return;
+  }
+  if (u.pathname.startsWith('/api/browse')) {
+    try {
+      const url = u.searchParams.get('url'); const action = u.searchParams.get('action') || 'read'; const arg = u.searchParams.get('arg') || '';
+      const out = await browse(url, action, arg, u.searchParams.get('target') === 'first');
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
+      res.end(JSON.stringify(out));
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: String(e.message || e) }));
+    }
+    return;
+  }
+  let p = decodeURIComponent(u.pathname);
+  if (p === '/') p = '/index.html';
+  const file = path.join(ROOT, p);
+  if (!file.startsWith(ROOT)) { res.writeHead(403); return res.end('no'); }
+  fs.readFile(file, (err, data) => {
+    if (err) { res.writeHead(404); return res.end('not found'); }
+    const hdr = { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' };
+    /* التوكن بيوصل للواجهة عن طريق كوكي من نفس الأصل — مفيش endpoint بيقوله لأي حد بره */
+    if (path.extname(file) === '.html') hdr['Set-Cookie'] = 'leil_bridge=' + TOKEN + '; Path=/; SameSite=Lax';
+    res.writeHead(200, hdr);
+    res.end(data);
+  });
+}
+const server = http.createServer((req, res) => {
+  handle(req, res).catch(e => {
+    try { res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ error: String((e && e.message) || e) })); } catch (e2) {}
+  });
+});
+function shutdown() {
+  stopServer();
+  try { server.close(); } catch (e) {}
+  setTimeout(() => process.exit(0), 300);
+}
+['SIGINT', 'SIGTERM', 'SIGHUP'].forEach(sg => { try { process.on(sg, shutdown); } catch (e) {} });
+process.on('exit', () => { stopServer(); });
+process.on('uncaughtException', e => { console.error('bridge error:', e && e.message); });
+process.on('unhandledRejection', e => { console.error('bridge rejection:', (e && e.message) || e); });
+
+server.on('clientError', (err, socket) => { try { socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch (e) {} });
+server.listen(PORT, '127.0.0.1', () => {
+  console.log('ليل — نسخة الكمبيوتر: http://127.0.0.1:' + PORT);
+  console.log('المتصفح: /api/browse?url=https://example.com  (action=read|screenshot|click&arg=نص الزر)');
+});
+process.on('SIGINT', () => { if (browserProc) browserProc.kill(); process.exit(0); });

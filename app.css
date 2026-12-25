@@ -348,3 +348,5 @@ body.no-composer .view{padding-bottom:calc(110px + env(safe-area-inset-bottom))}
 .ag-tool-row pre{margin:4px 0 0;white-space:pre-wrap;font-size:11.5px;background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:6px 8px;max-height:140px;overflow:auto}
 .ag-confirm{border:1px solid rgba(233,200,119,.4);background:rgba(233,200,119,.06);border-radius:12px;padding:10px 12px}
 .ag-confirm pre{white-space:pre-wrap;font-size:12px;background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:8px;max-height:200px;overflow:auto;margin:8px 0}
+
+.mem-src{margin-top:8px;font-size:12px;color:var(--muted,#8a8a8a);border-right:3px solid var(--line);padding:2px 8px;background:rgba(255,255,255,.03);border-radius:6px}
