@@ -52,6 +52,11 @@ const CATALOG = {
     archive: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-base.tar.bz2',
     size: 207557382, dir: 'sherpa-onnx-whisper-base', note: 'الافتراضي'
   },
+  espeak: {
+    kind: 'engine', label: 'بيانات النطق espeak-ng (٧ ميجا)', license: 'GPL-3.0 (espeak-ng)',
+    archive: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/espeak-ng-data.tar.bz2',
+    size: 7252012, extractTo: 'sherpa/espeak-ng-data', note: 'لازم لصوت كرم/نبرة المحلي'
+  },
   sd_turbo: {
     kind: 'image', label: 'صور — SD-Turbo (١.٨ جيجا، خطوة واحدة)', license: 'Stability AI Community (مجاني للاستخدام الشخصي)',
     file: 'https://huggingface.co/samoudi/sd-turbo-gguf/resolve/main/sd_turbo_q4_0.gguf',
@@ -123,7 +128,10 @@ function findTtsFiles(dir) {
   if (!onnx) return null;
   const tok = names.find((n) => n === 'tokens.txt');
   const voices = names.find((n) => n === 'voices.bin');
-  const espeak = has(path.join(dir, 'espeak-ng-data')) ? path.join(dir, 'espeak-ng-data') : null;
+  /* espeak-ng-data لازم يكون فيه phonindex — أرشيف بعض الموديلات بيجي ناقص، فبنرجع للي جوه sherpa */
+  let espeak = null;
+  const cand = [path.join(dir, 'espeak-ng-data'), path.join(sherpaRoot(), 'espeak-ng-data')];
+  for (const c of cand) { if (has(path.join(c, 'phonindex'))) { espeak = c; break; } }
   return { onnx: path.join(dir, onnx), tokens: tok ? path.join(dir, tok) : null, voices: voices ? path.join(dir, voices) : null, espeak };
 }
 
@@ -290,6 +298,43 @@ async function video(op) {
   return { ok: false, error: 'عملية غير معروفة: ' + kind };
 }
 
+
+/* ---------- فك الضغط بعد التحميل (كان ناقص: التحميل كان بينزل الأرشيف ومش بيفكّه) ---------- */
+function unpack(id) {
+  const c = CATALOG[id];
+  if (!c || !c.archive) return { ok: true, skipped: true };
+  const url = c.archive;
+  const name = path.basename(new URL(url).pathname);
+  const file = path.join(MODELS, name);
+  if (!has(file)) return { ok: false, error: 'الأرشيف مش موجود' };
+  const dest = c.extractTo ? path.join(MODELS, c.extractTo) : (c.dir ? path.join(MODELS, c.dir) : path.join(MODELS, id));
+  const tmp = dest + '.tmp-' + crypto.randomBytes(3).toString('hex');
+  try { fs.mkdirSync(tmp, { recursive: true }); } catch (e) { return { ok: false, error: e.message }; }
+  const r = require('child_process').spawnSync('tar', ['-xjf', file, '-C', tmp], { stdio: 'ignore' });
+  if (r.status !== 0) {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {}
+    return { ok: false, error: 'فك الضغط فشل (tar)' };
+  }
+  let entries = [];
+  try { entries = fs.readdirSync(tmp); } catch (e) {}
+  let src = tmp;
+  if (entries.length === 1) {
+    const one = path.join(tmp, entries[0]);
+    try { if (fs.statSync(one).isDirectory()) src = one; } catch (e) {}
+  }
+  try {
+    fs.mkdirSync(dest, { recursive: true });
+    for (const n of fs.readdirSync(src)) fs.renameSync(path.join(src, n), path.join(dest, n));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  } catch (e) { return { ok: false, error: 'نقل الملفات فشل: ' + e.message }; }
+  if (c.extractTo === 'sherpa' && process.platform !== 'win32') {
+    const b = path.join(dest, 'bin');
+    try { for (const n of fs.readdirSync(b)) fs.chmodSync(path.join(b, n), 0o755); } catch (e) {}
+  }
+  try { fs.unlinkSync(file); } catch (e) {}
+  return { ok: true, dir: dest };
+}
+
 /* ---------- تحميل الموديلات (يستكمل) ---------- */
 const dlState = {};
 function download(id) {
@@ -299,10 +344,13 @@ function download(id) {
   const name = c.name || path.basename(new URL(url).pathname);
   const target = path.join(MODELS, name);
   const part = target + '.part';
-  if (has(target) && fs.statSync(target).size >= (c.size || 0)) return { ok: true, done: true, file: target };
+  if (has(target)) { const up = unpack(id); return { ok: !!up.ok, done: !!up.ok, file: target, error: up.error }; }
   if (dlState[id] && dlState[id].running) return { ok: true, already: true };
   const st = { running: true, bytes: has(part) ? fs.statSync(part).size : 0, total: c.size || 0, error: null, done: false };
   dlState[id] = st;
+  if (id === 'sherpa' && CATALOG.espeak && !has(path.join(sherpaRoot(), 'espeak-ng-data', 'phonindex'))) {
+    setTimeout(() => { try { download('espeak'); } catch (e) {} }, 500);
+  }
   const go = (u, redirects) => {
     const mod = u.startsWith('https') ? https : http;
     const req = mod.get(u, { headers: Object.assign({ 'User-Agent': 'leil-media/1' }, st.bytes ? { Range: 'bytes=' + st.bytes + '-' } : {}) }, (res) => {
@@ -319,7 +367,9 @@ function download(id) {
         try {
           if (c.size && fs.statSync(part).size < c.size) { st.error = 'الملف ناقص'; return; }
           fs.renameSync(part, target);
-          st.done = true;
+          const up = unpack(id);
+          if (!up.ok) st.error = up.error;
+          st.done = !!up.ok;
         } catch (e) { st.error = e.message; }
       });
     });
@@ -341,7 +391,7 @@ function status() {
     if (c.dir) ready = has(path.join(MODELS, c.dir));
     else if (c.name) ready = has(path.join(MODELS, c.name));
     else ready = has(path.join(MODELS, c.extractTo || id));
-    s.models[id] = { label: c.label, kind: c.kind, size: c.size, license: c.license, ready, note: c.note || '', dl: dlState[id] ? { pct: dlState[id].total ? Math.round(dlState[id].bytes / dlState[id].total * 100) : 0, running: dlState[id].running, error: dlState[id].error } : null };
+    s.models[id] = { label: c.label, kind: c.kind, size: c.size, license: c.license, ready, note: c.note || '', dl: dlState[id] ? { pct: dlState[id].total ? Math.min(100, Math.round(dlState[id].bytes / dlState[id].total * 100)) : 0, running: dlState[id].running, error: dlState[id].error } : null };
   }
   return s;
 }
