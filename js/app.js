@@ -120,8 +120,46 @@
     if (DB_SET.has(k) && window.LeilStore) { try { window.LeilStore.put(k, v).catch(() => {}); } catch (e) {} return; }
     try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {}
   }
-  function saveSettings() { save(LS.set, S); try { window.LEIL_MAX_TOKENS = S.maxTokens || 2048; } catch (e) {} }
+  /* مفاتيح المزوّدين مبتتحفظش في المتصفح — بتتبعت لخزنة مشفّرة في الجسر */
+  let VAULT = { ready: false };
+  function vaultPush(id, key) {
+    try {
+      fetch(bridgeBase() + '/api/secrets', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ op: key ? 'set' : 'del', id: id, key: key || '' }) }).catch(function () {});
+    } catch (e) {}
+  }
+  async function vaultLoad() {
+    if (!NATIVE.available) return;
+    try {
+      const r = await fetch(bridgeBase() + '/api/secrets?op=get');
+      const j = await r.json();
+      if (j && j.keys) {
+        Object.keys(j.keys).forEach(function (id) {
+          if (!S.providers[id]) S.providers[id] = {};
+          if (j.keys[id]) S.providers[id].key = j.keys[id];
+        });
+      }
+      VAULT.ready = true;
+    } catch (e) {}
+  }
+  function saveSettings() {
+    try {
+      if (VAULT.ready && S.providers) {
+        const copy = JSON.parse(JSON.stringify(S));
+        Object.keys(copy.providers || {}).forEach(function (id) {
+          const p = copy.providers[id];
+          if (p && p.key) { vaultPush(id, p.key); p.key = ''; }
+        });
+        save(LS.set, copy);
+        window.LEIL_MAX_TOKENS = S.maxTokens || 2048;
+        return;
+      }
+    } catch (e) {}
+    save(LS.set, S);
+    try { window.LEIL_MAX_TOKENS = S.maxTokens || 2048; } catch (e) {}
+  }
   function saveChats() { save(LS.chats, chats); }
+  try { window.__leilSave = function () { saveSettings(); }; } catch (e) {}
   /* القواعد بتتحفظ محليًا، وبتتنسخ لجدول rules في SQLite على الجسر لو موجود */
   function rulesMirror() {
     if (!window.LeilStore || !NATIVE || !NATIVE.available) return;
@@ -1092,6 +1130,7 @@
       NATIVE = { checked:true, available:false, ready:false, state:'OFF', model:'', rssMB:null, err:'الجسر مش شغال', lastTokens:0, tps:0, models:[], sys:null, modelFiles:[], diskFreeGB:null, loadMs:0, restarts:0, download:null };
     }
     if (view === 'settings') render();
+    if (!VAULT.ready && NATIVE.available) { try { await vaultLoad(); } catch (e) {} }
     return NATIVE;
   }
   /* ستريم من llama-server عبر الجسر: الرد بيظهر حرف بحرف، وبيرجع أرقام القياس كمان */

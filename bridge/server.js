@@ -42,6 +42,12 @@ function tokenOk(req) {
   return !!val && val === TOKEN;
 }
 const ROOT = path.resolve(__dirname, '..');
+/* ---------- سجل تدقيق: كل إجراء حسّاس بيتسجل بسطر JSON ---------- */
+const AUDIT_FILE = process.env.LEIL_AUDIT || path.join(__dirname, 'audit.log');
+function audit(rec) {
+  try { fs.appendFileSync(AUDIT_FILE, JSON.stringify(Object.assign({ ts: new Date().toISOString() }, rec)) + '\n', { mode: 0o600 }); } catch (e) {}
+}
+
 const MIME = { '.html':'text/html; charset=utf-8', '.js':'text/javascript; charset=utf-8', '.css':'text/css; charset=utf-8',
   '.json':'application/json; charset=utf-8', '.webmanifest':'application/manifest+json', '.png':'image/png', '.jpg':'image/jpeg',
   '.svg':'image/svg+xml', '.md':'text/plain; charset=utf-8' };
@@ -558,6 +564,35 @@ function memCount() {
   try { return db.prepare('SELECT COUNT(*) AS c FROM mem').get().c; } catch (e) { return 0; }
 }
 
+/* ---------- خزنة الأسرار: مفاتيح المزوّدين مشفّرة على القرص (AES-256-GCM) ---------- */
+const SECRETS_FILE = process.env.LEIL_SECRETS || path.join(__dirname, 'secrets.enc.json');
+const SECRETS_KEY = path.join(__dirname, '.secret-key');
+function secMasterKey() {
+  try {
+    if (!fs.existsSync(SECRETS_KEY)) fs.writeFileSync(SECRETS_KEY, crypto.randomBytes(32), { mode: 0o600 });
+    const b = fs.readFileSync(SECRETS_KEY);
+    if (b.length === 32) return b;
+  } catch (e) {}
+  return crypto.createHash('sha256').update(String(TOKEN)).digest();
+}
+function secLoad() { try { return JSON.parse(fs.readFileSync(SECRETS_FILE, 'utf8')); } catch (e) { return {}; } }
+function secWrite(o) { try { fs.writeFileSync(SECRETS_FILE, JSON.stringify(o), { mode: 0o600 }); return true; } catch (e) { return false; } }
+function secEnc(v) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', secMasterKey(), iv);
+  const body = Buffer.concat([c.update(String(v), 'utf8'), c.final()]);
+  return { iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), data: body.toString('base64') };
+}
+function secDec(o) {
+  try {
+    const d = crypto.createDecipheriv('aes-256-gcm', secMasterKey(), Buffer.from(o.iv, 'base64'));
+    d.setAuthTag(Buffer.from(o.tag, 'base64'));
+    return Buffer.concat([d.update(Buffer.from(o.data, 'base64')), d.final()]).toString('utf8');
+  } catch (e) { return ''; }
+}
+function secGet(id) { const all = secLoad(); return all[id] ? secDec(all[id]) : ''; }
+function secSet(id, key) { const all = secLoad(); if (!key) delete all[id]; else all[id] = secEnc(key); return secWrite(all); }
+
 /* ---------- نسخ احتياطي متحقّق واستعادة (وثيقة ليل 6.5 / 14.1) ---------- */
 function memDbFile() { return process.env.LEIL_DB || path.join(__dirname, 'leil.db'); }
 function memBackupDir() { return path.join(path.dirname(memDbFile()), 'backups'); }
@@ -941,14 +976,37 @@ async function handle(req, res) {
       let b = {}; try { b = JSON.parse(raw || '{}'); } catch (e) {}
       const code = String(b.code || '');
       if (!code.trim()) return jj({ error: 'مفيش كود' }, 400);
+      audit({ tool: 'run_code', lang: b.lang || 'python', bytes: code.length, approved: b.approved !== false });
       if (code.length > 20000) return jj({ error: 'الكود طويل (أكبر من ٢٠ ألف حرف)' }, 400);
       const lang = b.lang === 'python' ? 'python' : 'js';
       const bin = lang === 'python' ? (process.env.PYTHON_BIN || 'python3') : process.execPath;
       const args = lang === 'python' ? ['-c', code] : ['-e', code];
       const t0 = Date.now();
       let out = '', err = '', killed = false;
+      /* صندوق رمل: مجلد فاضي خاص بالتشغيل + بيئة مقصوصة + منع شبكة لو النظام بيسمح (unshare -n) */
+      const sbRoot = path.join(process.env.LEIL_FS_ROOT || path.join(__dirname, 'workspace'), '.sandbox');
+      let sbDir = sbRoot;
+      try {
+        fs.mkdirSync(sbRoot, { recursive: true });
+        sbDir = fs.mkdtempSync(path.join(sbRoot, 'run-'));
+      } catch (e) { sbDir = sbRoot; }
+      const sandboxEnv = { PATH: process.env.PATH, HOME: sbDir, TMPDIR: sbDir, LANG: 'C.UTF-8', PYTHONNOUSERSITE: '1', PYTHONDONTWRITEBYTECODE: '1' };
+      let useBin = bin, useArgs = args, sandboxMode = 'basic';
+      if (lang === 'js') { useArgs = ['--permission', '--allow-fs-read=' + sbDir, '--allow-fs-write=' + sbDir].concat(args); }
+      if (process.platform === 'linux') {
+        const bw = ['bwrap', '--unshare-net', '--unshare-pid', '--die-with-parent',
+          '--ro-bind', '/usr', '/usr', '--ro-bind', '/bin', '/bin', '--ro-bind', '/sbin', '/sbin',
+          '--ro-bind', '/lib', '/lib', '--ro-bind', '/lib64', '/lib64', '--ro-bind', '/etc', '/etc',
+          '--bind', sbDir, '/work', '--chdir', '/work', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp'];
+        const t = require('child_process').spawnSync(bw[0], bw.slice(1).concat([bin, '-c', 'print(1)']), { timeout: 5000 });
+        if (!t.error && t.status === 0) { useBin = 'bwrap'; useArgs = bw.slice(1).concat([bin]).concat(args); sandboxMode = 'bwrap'; }
+      } else if (process.platform === 'darwin') {
+        const prof = '(version 1)(allow default)(deny network*)(deny file-write* (subpath "/"))(allow file-write* (subpath "' + sbDir + '"))';
+        const t = require('child_process').spawnSync('sandbox-exec', ['-p', prof, bin, '-c', 'print(1)'], { timeout: 5000 });
+        if (!t.error && t.status === 0) { useBin = 'sandbox-exec'; useArgs = ['-p', prof, bin].concat(args); sandboxMode = 'sandbox-exec'; }
+      }
       let p;
-      try { p = spawn(bin, args, { cwd: process.env.LEIL_FS_ROOT || path.join(__dirname, 'workspace'), stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: 'C.UTF-8' } }); }
+      try { p = spawn(useBin, useArgs, { cwd: sbDir, stdio: ['ignore', 'pipe', 'pipe'], env: sandboxEnv }); }
       catch (e) { return jj({ ok: false, error: 'مش قادر أشغّل ' + bin + ': ' + String(e.message || e) }); }
       const cap = v => v.length > 20000 ? v.slice(0, 20000) + '\n…(اتقطع)' : v;
       p.stdout.on('data', d => { out = cap(out + d.toString()); });
@@ -956,9 +1014,43 @@ async function handle(req, res) {
       const timer = setTimeout(() => { killed = true; try { p.kill('SIGKILL'); } catch (e) {} }, Number(process.env.RUN_TIMEOUT_MS || 10000));
       p.on('close', code2 => {
         clearTimeout(timer);
-        jj({ ok: code2 === 0, exit: code2, ms: Date.now() - t0, stdout: out, stderr: err, timeout: killed, lang: lang });
+        try { fs.rmSync(sbDir, { recursive: true, force: true }); } catch (e) {}
+        jj({ ok: code2 === 0, exit: code2, ms: Date.now() - t0, stdout: out, stderr: err, timeout: killed, lang: lang, sandbox: sandboxMode });
       });
       p.on('error', e => { clearTimeout(timer); jj({ ok: false, error: String(e.message || e) }); });
+    });
+    return;
+  }
+  if (u.pathname === '/api/audit') {
+    const cors = corsFor(req);
+    const jj = (o, c) => { res.writeHead(c || 200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors)); res.end(JSON.stringify(o)); };
+    if (!tokenOk(req)) return jj({ error: 'token' }, 403);
+    let lines = [];
+    try { lines = fs.readFileSync(AUDIT_FILE, 'utf8').trim().split('\n').filter(Boolean); } catch (e) {}
+    const n = Math.max(1, Math.min(500, Number(u.searchParams.get('tail')) || 50));
+    return jj({ count: lines.length, tail: lines.slice(-n).map(l => { try { return JSON.parse(l); } catch (e) { return { raw: l }; } }) });
+  }
+  if (u.pathname === '/api/secrets') {
+    const cors = Object.assign(corsFor(req), { 'Access-Control-Allow-Headers': 'Content-Type, X-Leil-Token', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' });
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    const jj = (o, c) => { res.writeHead(c || 200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors)); res.end(JSON.stringify(o)); };
+    if (!tokenOk(req)) return jj({ error: 'token' }, 403);
+    if (req.method === 'GET') {
+      const all = secLoad();
+      const ids = Object.keys(all);
+      if (u.searchParams.get('op') === 'get') { const out = {}; for (const id of ids) out[id] = secGet(id); return jj({ ids: ids, keys: out }); }
+      return jj({ ids: ids });
+    }
+    let raw = '';
+    req.on('data', c => { raw += c; if (raw.length > 200000) req.destroy(); });
+    req.on('end', () => {
+      let b = {}; try { b = JSON.parse(raw || '{}'); } catch (e) {}
+      const id = String(b.id || '').slice(0, 40);
+      if (!id) return jj({ ok: false, error: 'لازم id' }, 400);
+      audit({ tool: 'secret', id: id, op: b.op || 'set' });
+      if (b.op === 'del') return jj({ ok: secSet(id, ''), ids: Object.keys(secLoad()) });
+      if (b.op === 'set') return jj({ ok: secSet(id, String(b.key || '')), ids: Object.keys(secLoad()) });
+      return jj({ ok: false, error: 'op غير معروف' }, 400);
     });
     return;
   }
@@ -1021,6 +1113,7 @@ async function handle(req, res) {
         const r = require('child_process').spawnSync('git', args, { cwd: projDir, timeout: 8000, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME } });
         const out = String((r.stdout || '') + (r.stderr || ''));
         if (r.error) return jj({ ok: false, error: 'git مش متاح على الجهاز: ' + String(r.error.message || r.error) });
+        audit({ tool: 'git', sub: sub, ok: r.status === 0 });
         return jj({ ok: r.status === 0, sub: sub, out: out.slice(0, 6000), code: r.status });
       }
       if (op === 'test') {
@@ -1037,6 +1130,7 @@ async function handle(req, res) {
         if (!cmd) return jj({ ok: false, error: 'مفيش اختبارات معروفة في مجلد العمل (package.json scripts.test أو pytest)' }, 400);
         const r = require('child_process').spawnSync(cmd, args, { cwd: projDir, timeout: 60000, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: 'C.UTF-8' } });
         const out = String((r.stdout || '') + (r.stderr || ''));
+        audit({ tool: 'run_tests', cmd: cmd + ' ' + args.join(' '), ok: r.status === 0 });
         return jj({ ok: r.status === 0, cmd: cmd + ' ' + args.join(' '), code: r.status, out: out.slice(-6000) });
       }
       if (op === 'write') {
@@ -1049,6 +1143,7 @@ async function handle(req, res) {
           try {
             fs.mkdirSync(path.dirname(target), { recursive: true });
             fs.writeFileSync(target, String(b.text || ''), 'utf8');
+            audit({ tool: 'write_file', path: path.relative(ROOTFS, target), bytes: Buffer.byteLength(String(b.text || '')) });
             return jj({ ok: true, path: path.relative(ROOTFS, target), bytes: Buffer.byteLength(String(b.text || '')) });
           } catch (e) { return jj({ ok: false, error: String(e.message || e) }, 400); }
         });
