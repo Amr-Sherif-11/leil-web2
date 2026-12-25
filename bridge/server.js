@@ -233,16 +233,55 @@ const EVAL_BASE = path.join(EVAL_DIR, 'baseline.json');
 function evalSetRead() { try { return JSON.parse(fs.readFileSync(EVAL_SET, 'utf8')); } catch (e) { return { items: [] }; } }
 function evalHistRead() { try { const h = JSON.parse(fs.readFileSync(EVAL_HIST, 'utf8')); return Array.isArray(h) ? h : []; } catch (e) { return []; } }
 function evalBaseRead() { try { return JSON.parse(fs.readFileSync(EVAL_BASE, 'utf8')); } catch (e) { return null; } }
+/* ===== حساب حتمي للأرقام: الموديل الصغير بيغلط في الحساب، فبنحسبه إحنا ===== */
+function arToEnDigits(t) {
+  return String(t || '').replace(/[\u0660-\u0669]/g, d => String(d.charCodeAt(0) - 0x0660)).replace(/[\u06F0-\u06F9]/g, d => String(d.charCodeAt(0) - 0x06F0));
+}
+function quickMath(text) {
+  let t = arToEnDigits(text).replace(/[\u066A]/g, '%').replace(/[\u00D7xX]/g, '*').replace(/[\u00F7]/g, '/').replace(/[\u2212\u2013]/g, '-').replace(/\u060C/g, ',');
+  let m = t.match(/(-?\d+(?:\.\d+)?)\s*%\s*(?:من|of)\s*(-?\d+(?:\.\d+)?)/i);
+  if (m) { const v = Number(m[1]) / 100 * Number(m[2]); return { expr: m[0].trim(), value: Math.round(v * 1e6) / 1e6 }; }
+  const ops = t.match(/[+\-*\/]/g) || [];
+  const nums = t.match(/-?\d+(?:\.\d+)?/g) || [];
+  if (ops.length === 1 && nums.length === 2) {
+    const i = t.search(/[+\-*\/]/);
+    const a = Number(nums[0]), b = Number(nums[1]);
+    let v = null;
+    if (t[i] === '+') v = a + b; else if (t[i] === '-') v = a - b; else if (t[i] === '*') v = a * b;
+    else if (t[i] === '/') v = b === 0 ? null : a / b;
+    if (v !== null && Math.abs(v) < 1e12) return { expr: (nums[0] + ' ' + t[i] + ' ' + nums[1]), value: Math.round(v * 1e6) / 1e6 };
+  }
+  return null;
+}
+function arNum(n) { return String(n).replace(/\d/g, d => '\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669'[Number(d)]); }
+/* برومبت المحرك المحلي — نسخة مُقاسة: أعلى دقة وأسرع رد على Jais 0.9B */
+const LOCAL_SYS_PROMPT = 'انت «ليل»، مساعد عمرو. ارد بالعامية المصرية، سطر أو اتنين، مفيش مقدمات ومفيش إنجليزي. نفّذ أي طلب كتابة أو تلخيص على طول من غير اعتذار. لو طلب ترجمة لإنجليزي رد بالإنجليزي بس. للحقائق اللي مش متأكد منها قول «مش عارف» وبس. لو السؤال عن حاجة مش موجودة في الواقع (دولة أو مدينة أو شخص مش معروف) قول «مش عارف» وماتألفش.';
+function stripTashkeel(t) { return String(t || '').replace(/[\u064B-\u065F\u0670\u06D6-\u06ED]/g, ''); }
+/* نفس تنضيف الواجهة: شيل التفكير الإنجليزي واقطع الهلوسة بعد الاعتراف بالجهل */
+function cleanLocalReply(t) {
+  let x = String(t || '').trim();
+  x = x.replace(/<\/?[a-zA-Z_]+\|[a-zA-Z_]+>/g, ' ').replace(/<\/?think[^>]*>/gi, ' ');
+  x = x.replace(/^(بالتأكيد|بالطبع|طبعاً|طبعا|حسناً|حسنا)[\s،,:.!\-]+/i, '');
+  if (/^(we need to|we should|the user|let me|okay,|sure,)/i.test(x) && /[\u0600-\u06FF]/.test(x)) {
+    const arRatio = function (sg) { const ar = (sg.match(/[\u0600-\u06FF]/g) || []).length; const la = (sg.match(/[A-Za-z]/g) || []).length; return ar > 0 && ar >= la * 0.5; };
+    const segs = x.split(/(?<=[.!?])\s+/).filter(arRatio);
+    if (segs.length) x = segs.join(' ').trim();
+  }
+  const refM = x.match(/^(مش عارف|معرفش|ماعرفش|مش متأكد|لا أعرف)\s*(?:،|,)/);
+  if (refM) x = refM[1];
+  return x.trim();
+}
 async function evalAsk(q) {
   const body = { model: 'local', messages: [
-    { role: 'system', content: 'جاوب بإجابة قصيرة مباشرة بالمصري. لو مش عارف قول «مش عارف».' },
-    { role: 'user', content: q }], max_tokens: 120, temperature: 0.2, stream: false };
+    { role: 'system', content: LOCAL_SYS_PROMPT },
+    { role: 'user', content: q }], max_tokens: 120, temperature: 0.2, top_p: 0.85, repeat_penalty: 1.05, stream: false,
+    chat_template_kwargs: { reasoning_effort: 'low' } };
   const r = await fetch('http://127.0.0.1:' + LLM_PORT + '/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const j = await r.json();
   const ch = (j.choices || [])[0] || {};
   const msg = ch.message || {};
   /* قوالب Jais بتحط النص في reasoning_content لما مفيش رد نهائي */
-  return String(msg.content || msg.reasoning_content || ch.text || '').trim();
+  return cleanLocalReply(String(msg.content || msg.reasoning_content || ch.text || ''));
 }
 async function evalRun(limit) {
   const st = await startServer(findGguf());
@@ -252,9 +291,12 @@ async function evalRun(limit) {
   for (const it of items) {
     const t0 = Date.now(); let ans = '';
     try { ans = await evalAsk(it.q); } catch (e) { ans = ''; }
-    const low = ans.toLowerCase();
+    const low = stripTashkeel(ans).toLowerCase();
     const want = (it.expect || []).map(x => String(x).toLowerCase());
-    const pass = want.length ? want.some(w => low.includes(w)) : ans.length > 0;
+    const bad = (it.reject || []).map(x => String(x).toLowerCase());
+    let pass = want.length ? want.some(w => low.includes(w)) : ans.length > 0;
+    if (pass && bad.length && bad.some(w => low.includes(w))) pass = false;
+    if (pass && it.max_len && ans.length > Number(it.max_len)) pass = false;
     res.push({ id: it.id, q: it.q, pass: pass, ms: Date.now() - t0, ans: ans.slice(0, 240) });
   }
   const passed = res.filter(r => r.pass).length;
@@ -1289,6 +1331,20 @@ async function handle(req, res) {
     req.on('end', async () => {
       let body = {}; try { body = JSON.parse(raw || '{}'); } catch (e) {}
       const lastUser = (Array.isArray(body.messages) ? body.messages : []).filter(m => m && m.role === 'user').slice(-1)[0];
+      /* حساب بسيط؟ نحسبه إحنا ونجاوب على طول (أدق وأسرع من الموديل) */
+      /* طلب ترجمة/رد بالإنجليزي؟ توجيه صريح للموديل */
+      if (lastUser && /(إنجليزي|انجليزي|إنكليزي|english)/i.test(lastUser.content)) {
+        lastUser.content = lastUser.content + '\n\n(اكتب الرد بالإنجليزي بس، من غير أي عربي.)';
+      }
+      const qm = lastUser ? quickMath(lastUser.content) : null;
+      if (qm && lastUser.content.trim().length < 60) {
+        const ansTxt = arNum(qm.value);
+        audit({ tool: 'quick_math', expr: qm.expr, value: qm.value });
+        res.writeHead(200, Object.assign({ 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' }, cors));
+        res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: ansTxt } }] }) + '\n\n');
+        res.write('data: [DONE]\n\n');
+        return res.end();
+      }
       const pick = pickModel(body.task || 'auto', lastUser ? lastUser.content : '');
       const modelPath = body.model ? path.join(MODELS_DIR, path.basename(body.model)) : (pick.path || findGguf());
       const st = await startServer(modelPath);
@@ -1301,15 +1357,17 @@ async function handle(req, res) {
         model: 'local',
         messages: Array.isArray(body.messages) ? body.messages : [],
         max_tokens: Math.max(32, Math.min(4096, body.max_tokens || 600)),
-        temperature: typeof body.temperature === 'number' ? body.temperature : 0.7,
-        top_p: typeof body.top_p === 'number' ? body.top_p : 0.9,
-        repeat_penalty: typeof body.repeat_penalty === 'number' ? body.repeat_penalty : 1.1,
+        temperature: typeof body.temperature === 'number' ? body.temperature : 0.2,
+        top_p: typeof body.top_p === 'number' ? body.top_p : 0.8,
+        repeat_penalty: typeof body.repeat_penalty === 'number' ? body.repeat_penalty : 1.05,
         stream: true,
         stream_options: { include_usage: true }
       };
       if (body.stop) payload.stop = body.stop;
       /* خيارات القالب (مستوى تفكير Jais وغيره) لازم تعدّي للمحرك زي ما هي */
-      if (body.chat_template_kwargs && typeof body.chat_template_kwargs === 'object') payload.chat_template_kwargs = body.chat_template_kwargs;
+      /* Jais 3: مستوى التفكير الافتراضي «منخفض» — بيرجّع الجواب النهائي بدل التفكير، وأسرع ~9 مرات */
+      payload.chat_template_kwargs = Object.assign({ reasoning_effort: (body.reasoning_effort || 'low') },
+        (body.chat_template_kwargs && typeof body.chat_template_kwargs === 'object') ? body.chat_template_kwargs : {});
       if (body.reasoning_effort) payload.reasoning_effort = body.reasoning_effort;
       res.writeHead(200, Object.assign({ 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' }, cors));
       try {
