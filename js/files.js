@@ -249,8 +249,13 @@ window.LeilFiles = (function () {
       var cursor = 0, starts = chunks.map(function (c) { var i = d.text.indexOf(c.text.slice(0, 60), cursor); if (i < 0) i = cursor; cursor = i + c.text.length; return i; });
       var pages = [];
       var body = picked.map(function (c) {
-        var pg = d.pages ? pageAt(d.text, starts[c.i] || 0) : 0;
-        if (pg && pages.indexOf(pg) < 0) pages.push(pg);
+        var found = [], re = /—\s*صفحة\s*(\d+)\s*—/g, mm;
+        while ((mm = re.exec(String(c.text || '')))) { var n2 = parseInt(mm[1], 10); if (found.indexOf(n2) < 0) found.push(n2); }
+        var pg = 0;
+        if (d.pages) {
+          if (found.length) { pg = found[0]; found.forEach(function (n3) { if (pages.indexOf(n3) < 0) pages.push(n3); }); }
+          else { pg = pageAt(d.text, starts[c.i] || 0); if (pg && pages.indexOf(pg) < 0) pages.push(pg); }
+        }
         return (pg ? '[صفحة ' + pg + '] ' : '') + c.text;
       }).join('\n…\n');
       parts.push('### المستند: ' + d.name + (d.pages ? ' (' + d.pages + ' صفحة)' : '') +

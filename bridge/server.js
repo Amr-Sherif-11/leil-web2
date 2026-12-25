@@ -173,7 +173,7 @@ function llmStatus() {
   return { state: state, ready: !!llm.ready, starting: !!llm.starting, model: llm.model ? path.basename(llm.model) : '', err: llm.err,
     port: LLM_PORT, bin: llm.bin || '', rssMB: llm.proc ? rssMB(llm.proc.pid) : null,
     uptimeSec: llm.startedAt ? Math.round((Date.now() - llm.startedAt) / 1000) : 0,
-    loadMs: llm.loadMs || 0, restarts: llm.restarts || 0 };
+    loadMs: llm.loadMs || 0, restarts: llm.restarts || 0, ctx: Number(process.env.LLM_CTX || (os.totalmem() >= 6 * 1073741824 ? 3072 : 2048)) };
 }
 function sysInfo() {
   const c = os.cpus() || [];

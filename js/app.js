@@ -1086,7 +1086,7 @@
       const j = await r.json();
       const sv = j.server || {};
       NATIVE = { checked:true, available: !!j.available, ready: !!sv.ready, state: sv.state || 'OFF', model: sv.model || (j.model ? String(j.model).split('/').pop() : ''), rssMB: sv.rssMB || null, err: sv.err || '', lastTokens: NATIVE.lastTokens || 0, tps: NATIVE.tps || 0, models: j.models || [], sys: j.sys || null,
-        modelFiles: j.modelFiles || [], diskFreeGB: j.diskFreeGB || null, loadMs: sv.loadMs || 0, restarts: sv.restarts || 0, download: j.download || null };
+        modelFiles: j.modelFiles || [], diskFreeGB: j.diskFreeGB || null, loadMs: sv.loadMs || 0, restarts: sv.restarts || 0, ctx: sv.ctx || 0, download: j.download || null };
     } catch (e) {
       NATIVE = { checked:true, available:false, ready:false, state:'OFF', model:'', rssMB:null, err:'الجسر مش شغال', lastTokens:0, tps:0, models:[], sys:null, modelFiles:[], diskFreeGB:null, loadMs:0, restarts:0, download:null };
     }
@@ -1115,7 +1115,7 @@
     });
     if (!r.ok || !r.body) throw new Error('الجسر رفض: HTTP ' + r.status);
     const reader = r.body.getReader(), dec = new TextDecoder();
-    let buf = '', content = '', usage = null, err = '', firstMs = 0;
+    let buf = '', content = '', reasoning = '', usage = null, err = '', firstMs = 0;
     while (true) {
       const rd = await reader.read();
       if (rd.done) break;
@@ -1130,12 +1130,13 @@
         if (j.error) { err = j.error; continue; }
         const dl = ((j.choices || [{}])[0] || {}).delta || {};
         if (dl.content) { if (!firstMs) firstMs = Date.now() - t0; content += dl.content; if (onToken) onToken(dl.content, content); }
-        else if (dl.reasoning_content && !content && onToken) onToken('', 'بيفكر…');
+        else if (dl.reasoning_content && !content) { reasoning += dl.reasoning_content; if (onToken) onToken('', 'بيفكر…'); }
         if (j.usage) usage = j.usage;
       }
     }
     if (err && !content) throw new Error(err);
     /* ستريم قطع من غير ولا حرف = الجسر وقع أو الموديل اتقتل — لازم نعتبرها فشل ونرجع للمحلي */
+    if (!content.trim() && reasoning.trim()) content = reasoning.trim();
     if (!content.trim()) throw new Error('الجسر قطع الرد من غير نص');
     const toks = (usage && usage.completion_tokens) || 0;
     const secs = Math.max(0.3, (Date.now() - t0 - firstMs) / 1000);
@@ -1239,6 +1240,9 @@
 
   function cleanReply(t) {
     let x = String(t || '').trim();
+    /* علامات تفكير Jais بتتسرّب أحيانًا جوه النص — بنشيلها */
+    x = x.replace(/<\/?[a-zA-Z_]+\|[a-zA-Z_]+>/g, ' ').replace(/<\/?think[^>]*>/gi, ' ').replace(/\b(ifm|think_faster|reasoning)\b\s*\|?/gi, ' ');
+    x = x.replace(/^\s*[|>\-]+\s*/, '');
     x = x.replace(/^(بالتأكيد|بالطبع|طبعاً|طبعا|أكيد|حسناً|حسنا|تمام)[\s،,:.!\-]+/i, '');
     x = x.replace(/\n{3,}/g, '\n\n');
     x = x.replace(/[ \t]+\n/g, '\n');
@@ -2043,7 +2047,12 @@
     let text = input.value.trim();
     if (!text && !docs.length) return;
     if (!text && docs.length) text = 'لخصلي الملف ده';
-    const ctx = docs.length ? FILES.buildContext(docs, text, S.ctxChars || 24000) : { text: '', used: [] };
+    let docBudget = S.ctxChars || 24000;
+    if (NATIVE.ready) {
+      const engCtx = Number(NATIVE.ctx || 0) || 2048;
+      docBudget = Math.max(1200, Math.min(docBudget, Math.floor((engCtx - 900) * 3)));
+    }
+    const ctx = docs.length ? FILES.buildContext(docs, text, docBudget) : { text: '', used: [] };
     const imgs = docs.length ? FILES.imagesFor(docs) : [];
     const fileMeta = docs.map(d => ({
       name: d.name, kind: d.kind,
