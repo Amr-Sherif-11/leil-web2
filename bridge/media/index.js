@@ -17,13 +17,12 @@ const https = require('https');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 /* صوت مصري محلي (F5/Habibi EGY) — ملف مستقل، لو مش موجود بنرجع لـsherpa */
-let egyTts = null;
-try { egyTts = require('./tts-xtts.js'); } catch (e) { egyTts = null; }
+
 /* لازم نتأكد إن بيئة بايثون موجودة قبل أي نداء — لو مش موجودة، spawn بيرمي 'error'
    غير ملتقط وبيوقّع الجسر كله. بنتحقق الأول وبنرجع لـsherpa بهدوء. */
 function egyReady() {
   if (!egyTts) return false;
-  const py = process.env.EGY_TTS_PYTHON || path.join(__dirname, '..', 'tools', 'egy-tts', 'venv',
+  const py = process.env.EGY_TTS_PYTHON || path.join(EGY_ROOT, 'venv',
     process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
   return has(py);
 }
@@ -37,6 +36,18 @@ for (const d of [BIN, MODELS, OUT]) { try { fs.mkdirSync(d, { recursive: true })
 const exe = (n) => path.join(BIN, process.platform === 'win32' ? n + '.exe' : n);
 const has = (p) => { try { return fs.existsSync(p); } catch (e) { return false; } };
 const libEnv = () => (process.platform === 'linux' ? { LD_LIBRARY_PATH: path.join(sherpaRoot(), 'lib') + (process.env.LD_LIBRARY_PATH ? ':' + process.env.LD_LIBRARY_PATH : '') } : {});
+/* اختيار المحرك المصري تلقائيًا: XTTS لو متسطّب، وإلا F5.
+   XTTS بيتسطّب في tools/egy-tts/xtts/ (venv + model) وبيكون فيه egy_tts_server.py. */
+const EGY_ROOT = path.join(__dirname, '..', 'tools', 'egy-tts');
+const EGY_XTTS = path.join(EGY_ROOT, 'xtts');
+const EGY_XTTS_PY = path.join(EGY_XTTS, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+const EGY_XTTS_MODEL = path.join(EGY_XTTS, 'model', 'model.pth');
+const EGY_XTTS_SERVER = path.join(EGY_XTTS, 'egy_tts_server.py');
+const egyUsesXtts = has(EGY_XTTS_PY) && has(EGY_XTTS_MODEL) && has(EGY_XTTS_SERVER);
+if (egyUsesXtts) { process.env.EGY_TTS_PYTHON = EGY_XTTS_PY; process.env.EGY_TTS_DIR = EGY_XTTS; }
+let egyTts = null;
+try { egyTts = require('./tts-xtts.js'); } catch (e) { egyTts = null; }
+
 const threads = () => Math.max(1, Math.min(6, (os.cpus() || [1]).length - 1));
 
 /* ---------- كتالوج الموديلات (كلها مجانية، والترخيص مكتوب) ---------- */
@@ -153,14 +164,13 @@ function ttsModelDir(id) {
   const c = CATALOG[id] || CATALOG.tts_kareem;
   return path.join(MODELS, c.dir);
 }
-/* بيانات espeak الكاملة (phondata + phontab + phonindex) — حزم الموديلات ساعات بتنزل ناقصة */
+/* بيانات espeak الكاملة محتاجة phondata + phontab + phonindex — حزم الموديلات ساعات بتنزل ناقصة */
 function espeakComplete(d) {
   return !!d && has(path.join(d, 'phondata')) && has(path.join(d, 'phontab')) && has(path.join(d, 'phonindex'));
 }
 function sharedEspeak() {
   const shared = path.join(MODELS, 'espeak-ng-data');
-  if (espeakComplete(shared)) return shared;
-  return null;
+  return espeakComplete(shared) ? shared : null;
 }
 function findTtsFiles(dir) {
   let names = [];
@@ -397,6 +407,7 @@ let egyProc = null;
 function egyStatus() {
   const venv = has(EGY_VENV_PY), model = has(EGY_MODEL);
   return {
+    engine: (venv && model && has(EGY_XTTS_SERVER)) ? 'xtts' : (has(path.join(EGY_ROOT, 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')) ? 'f5' : 'none'),
     installed: venv && model, venv, model,
     platform_ok: process.platform === 'win32',
     size_gb: 4,

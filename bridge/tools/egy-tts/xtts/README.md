@@ -44,9 +44,22 @@
 | `setup_leil_egy_tts.bat` | اللي بيتداس عليه (دوبل كليك) |
 | `install_egy_tts.ps1` | السكربت الكامل: بايثون، مكتبات، تحميل مقاوم للانقطاع، اختبار |
 | `egy_tts_selftest.py` | توليد عينة + فلتر + تحقق بمقياسين |
+| `egy_tts_server.py` | خدمة الصوت اللي `bridge/media` بينادي عليها (`/health` و`/tts`) — **الفلتر بيتطبق على كل نص خارج جواها** |
+| `start_egy_tts_server.bat` | تشغيل الخدمة يدويًا للتجربة |
 | `egy_tts_filter.py` | سلسلة تحسين الصوت (numpy فقط) |
 | `model/` | الموديل المصري (بيتنزّل أول مرة) |
 | `venv/` | بيئة بايثون المعزولة |
+
+## الخدمة (`egy_tts_server.py`)
+
+`bridge/media/index.js` بيدوّر على `tools/egy-tts/xtts/egy_tts_server.py` عشان يختار XTTS بدل F5. الواجهة:
+
+```
+GET  /health                 -> {"ok": true, "engine": "xtts-egyptian", "sr": 24000}
+POST /tts   {"text": "..."}  -> audio/wav
+```
+
+**كل نص خارج من الخدمة بيمر على الفلتر** (highpass ٨٠ + de-esser + compressor ٢:١ + ضبط مستوى + high-shelf ‎-3dB) — مش الاختبار بس. اتأكدت من ده باختبار فعلي: حطيت موديل وهمي بيولّد نغمة ٦.٥ كيلو، والناتج من `/tts` رجع الحدة فيه أقل (٠.٣٢٩ → ٠.٢١٧)، والـ`/health` و`/tts` رجّعوا ٢٠٠ بالشكل الصح.
 
 ## بعد التثبيت: استخدامه في ليل
 

@@ -1701,6 +1701,38 @@
       '<div class="row-inline" style="margin-top:8px"><button class="mini" data-act="sec-refresh">حدّث</button></div></div>';
   }
 
+  /* لوحة المحرك: التوجيه + المعاينة + الإعداد الموحّد + جوجل + تحكم النظام */
+  let STK = { loaded: false, router: null, previews: [], cfg: null, google: null, sys: null };
+  async function stackLoad() {
+    const get = async (u) => { try { return await (await fetch(bridgeBase() + u)).json(); } catch (e) { return {}; } };
+    STK.router = await get('/api/router?task=text');
+    const pr = await get('/api/preview'); STK.previews = pr.previews || [];
+    STK.cfg = await get('/api/config');
+    STK.google = await get('/api/google/status');
+    STK.sys = await get('/api/system');
+    STK.loaded = true;
+  }
+  function stackHTML() {
+    if (!NATIVE.available) return '';
+    if (!STK.loaded) { stackLoad().then(function () { if (view === 'settings' || view === 'more') render(); }); }
+    const r = STK.router || {};
+    const c = STK.cfg || {};
+    const g = STK.google || {};
+    const sy = (STK.sys && STK.sys.capabilities) || {};
+    const pv = (STK.previews || []);
+    const pvRows = pv.length ? pv.map(x => '<div class="row-inline" style="justify-content:space-between"><span class="small">' + esc(x.dir || '') + ' · ' + esc(x.url) + '</span><a class="mini" href="' + esc(x.url) + '" target="_blank" rel="noopener">افتح</a></div>').join('')
+      : '<div class="small">مفيش معاينة شغالة — قول لليل «اعرض الموقع» وهو يفتحه.</div>';
+    const eff = (c.effective || {});
+    const cfgLine = eff.budget ? ('الميزانية: ' + esc(String(eff.budget.value)) + ' (' + esc(eff.budget.source) + ')') : '';
+    return '<div class="card"><h3>المحرك والتوجيه<span class="st">محلي</span></h3>' +
+      '<p class="small"><b>توجيه المهام:</b> ' + (r.model ? ('النص/الكود → ' + esc(r.model)) : 'بيتحدد وقت الطلب') + (r.budget_gb ? ' · ميزانية ' + esc(String(r.budget_gb)) + ' جيجا' : '') + '</p>' +
+      '<p class="small"><b>ملف الإعداد:</b> ' + esc(c.file || 'bridge/leil.yaml') + ' — ' + cfgLine + '</p>' +
+      '<div style="margin-top:6px"><b class="small">معاينة موقع</b>' + pvRows + '</div>' +
+      '<p class="small"><b>جوجل:</b> ' + (g.configured ? (g.has_token ? 'مربوط ✓' : 'المفاتيح موجودة — محتاج تسجيل دخول') : 'مش مربوط — محتاج Client ID و Client Secret (Desktop app) منك') + '</p>' +
+      '<p class="small"><b>تحكم النظام:</b> ' + esc(sy.platform || '') + ' · ويندوز: ' + (sy.windows_ui && sy.windows_ui.supported ? 'متاح' : 'مش على النظام ده') + ' · أندرويد: ' + (sy.android && sy.android.supported ? 'متاح' : 'مش متاح (ADB للتطوير بس)') + '</p>' +
+      '<div class="row-inline" style="margin-top:8px"><button class="mini" data-act="stack-refresh">حدّث</button></div></div>';
+  }
+
   function nativeHTML() {
     const hosted = !/^(127\.0\.0\.1|localhost)$/.test(location.hostname);
     const SYS = NATIVE.sys || null;
@@ -2020,7 +2052,7 @@
         '<button class="mini" data-act="prov-toggle" data-id="' + id + '">' + (c.enabled === false ? 'تشغيل' : 'إيقاف') + '</button></div>' +
         (id === 'openrouter' && orFree ? '<div class="chips" style="margin-top:8px">' + orFree.slice(0, 40).map(m => '<button class="chip' + (c.model === m ? ' on' : '') + '" data-act="or-pick" data-v="' + esc(m) + '">' + esc(m.replace('/:free', '') ) + '</button>').join('') + '</div>' : '') + '</div>';
     }).join('');
-    return sovereignHTML() + securityHTML() + nativeHTML() + customHTML() + wllamaHTML() + modelsHTML() + genHTML() + '<div class="card"><h3>المزوّدون<span class="st">اختياري</span></h3>' +
+    return sovereignHTML() + securityHTML() + stackHTML() + nativeHTML() + customHTML() + wllamaHTML() + modelsHTML() + genHTML() + '<div class="card"><h3>المزوّدون<span class="st">اختياري</span></h3>' +
       '<p class="small">كل المزوّدين دول اختياريين. ليل شغال من غيرهم في الوضع السيادي — موديل على جهازك، مفيش مفتاح ولا شركة. أي مفتاح بتضيفه هنا معناه إن كلامك ممكن يطلع لشركة بره.</p>' +
       '<p class="small">لو فعّلتهم: ليل بيجرّب من فوق لتحت، وأول مزوّد يرد هو اللي اسمه بيظهر تحت الرسالة. لو خلص الحد، بينتقل لوحده للي بعده.</p>' +
       '<div class="row-inline" style="margin-top:8px"><button class="mini gold" data-act="prov-test-all">جرب المزوّدين</button><button class="mini" data-act="wiz-open">خطوات اختيارية</button></div>' +
@@ -2987,6 +3019,7 @@
           if (j.ok) probeNative();
         }).catch(function (e) { if (out) out.textContent = '✗ ' + String(e.message || e).slice(0, 60); });
     }
+    else if (act === 'stack-refresh') { STK.loaded = false; stackLoad().then(function () { render(); toast('اتحدّث'); }); }
     else if (act === 'sec-refresh') { SECP.loaded = false; secLoad().then(function () { render(); toast('اتحدّث'); }); }
     else if (act === 'sec-undo') {
       fetch(bridgeBase() + '/api/fs?op=rollback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: id }) })

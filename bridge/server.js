@@ -48,6 +48,183 @@ function audit(rec) {
   try { fs.appendFileSync(AUDIT_FILE, JSON.stringify(Object.assign({ ts: new Date().toISOString() }, rec)) + '\n', { mode: 0o600 }); } catch (e) {}
 }
 
+/* ===== Google APIs (OAuth2 + PKCE) — كل حاجة جاهزة ما عدا مفاتيح عمرو ===== */
+const GOOGLE_SCOPES = {
+  gmail: ['https://www.googleapis.com/auth/gmail.readonly', 'https://www.googleapis.com/auth/gmail.send'],
+  calendar: ['https://www.googleapis.com/auth/calendar'],
+  drive: ['https://www.googleapis.com/auth/drive.readonly']
+};
+const GOOGLE_AUTH = 'https://accounts.google.com/o/oauth2/v2/auth';
+const GOOGLE_TOKEN = 'https://oauth2.googleapis.com/token';
+const GOOGLE_REDIRECT = 'http://127.0.0.1:53682/google/callback';
+let googlePkce = { verifier: '', state: '', provider: '', at: 0 };
+let googleCallbackSrv = null;
+function googleCreds() { return { id: secGet('google_client_id') || '', secret: secGet('google_client_secret') || '' }; }
+function googleToken() { const raw = secGet('google_token'); if (!raw) return null; try { return JSON.parse(raw); } catch (e) { return null; } }
+function googleSaveToken(obj) { const all = secLoad(); all.google_token = secEnc(JSON.stringify(obj)); secWrite(all); }
+function b64url(buf) { return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+function googleAuthUrl(provider) {
+  const creds = googleCreds();
+  if (!creds.id || !creds.secret) return { ok: false, needKeys: true,
+    error: 'محتاج Google OAuth client (Desktop app) من عمرو: Client ID + Client Secret.',
+    steps: ['افتح https://console.cloud.google.com/apis/credentials', 'Create credentials → OAuth client ID → نوع Desktop app',
+      'انسخ Client ID و Client Secret', 'حطهم من الإعدادات → المزوّدون → Google، أو POST /api/secrets {id:"google_client_id",value:"..."} و{id:"google_client_secret",value:"..."}'],
+    redirect: GOOGLE_REDIRECT };
+  const scopes = GOOGLE_SCOPES[provider] || GOOGLE_SCOPES.gmail;
+  const verifier = b64url(crypto.randomBytes(32));
+  const challenge = b64url(crypto.createHash('sha256').update(verifier).digest());
+  const state = b64url(crypto.randomBytes(16));
+  googlePkce = { verifier: verifier, state: state, provider: provider, at: Date.now() };
+  const url = GOOGLE_AUTH + '?' + new URLSearchParams({
+    client_id: creds.id, redirect_uri: GOOGLE_REDIRECT, response_type: 'code', scope: scopes.join(' '),
+    code_challenge: challenge, code_challenge_method: 'S256', state: state, access_type: 'offline', prompt: 'consent'
+  }).toString();
+  return { ok: true, url: url, provider: provider, scopes: scopes, redirect: GOOGLE_REDIRECT };
+}
+async function googleExchange(code) {
+  const creds = googleCreds();
+  const body = new URLSearchParams({ code: code, client_id: creds.id, client_secret: creds.secret,
+    redirect_uri: GOOGLE_REDIRECT, grant_type: 'authorization_code', code_verifier: googlePkce.verifier });
+  const r = await fetch(GOOGLE_TOKEN, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString() });
+  const j = await r.json();
+  if (!r.ok || !j.access_token) return { ok: false, error: 'فشل تبادل الكود: ' + JSON.stringify(j).slice(0, 300) };
+  const tok = { access_token: j.access_token, refresh_token: j.refresh_token || (googleToken() || {}).refresh_token || '',
+    expires_at: Date.now() + (j.expires_in || 3600) * 1000, scope: j.scope || '', provider: googlePkce.provider, ts: new Date().toISOString() };
+  googleSaveToken(tok);
+  audit({ tool: 'google_oauth', provider: googlePkce.provider, ok: true });
+  return { ok: true, provider: googlePkce.provider, scope: tok.scope };
+}
+async function googleAccessToken() {
+  const t = googleToken();
+  if (!t) return null;
+  if (t.expires_at && Date.now() < t.expires_at - 60000) return t.access_token;
+  const creds = googleCreds();
+  if (!creds.id || !t.refresh_token) return null;
+  const r = await fetch(GOOGLE_TOKEN, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: creds.id, client_secret: creds.secret, refresh_token: t.refresh_token, grant_type: 'refresh_token' }).toString() });
+  const j = await r.json();
+  if (!r.ok || !j.access_token) return null;
+  googleSaveToken(Object.assign({}, t, { access_token: j.access_token, expires_at: Date.now() + (j.expires_in || 3600) * 1000 }));
+  return j.access_token;
+}
+/* ===== إعداد موحّد: leil.yaml (بدون مكتبات) — الأولوية: متغيرات البيئة > leil.yaml > الافتراضي ===== */
+const CONFIG_FILE = process.env.LEIL_CONFIG || path.join(__dirname, 'leil.yaml');
+function yamlParse(text) {
+  const out = {};
+  const stack = [{ indent: -1, obj: out }];
+  String(text || '').split(/\r?\n/).forEach((line) => {
+    if (!line.trim() || /^\s*#/.test(line)) return;
+    const m = /^(\s*)([A-Za-z0-9_.-]+)\s*:\s*(.*)$/.exec(line);
+    if (!m) return;
+    const indent = m[1].length;
+    const key = m[2];
+    let val = m[3].trim();
+    while (stack.length > 1 && indent <= stack[stack.length - 1].indent) stack.pop();
+    const parent = stack[stack.length - 1].obj;
+    if (val === '') { const obj = {}; parent[key] = obj; stack.push({ indent: indent, obj: obj }); return; }
+    if (/^["']/.test(val)) {
+      const q = val[0];
+      const end = val.indexOf(q, 1);
+      val = end > 0 ? val.slice(1, end) : val.slice(1);
+    } else {
+      val = val.replace(/\s+#.*$/, '').trim();
+      if (/^(true|false)$/i.test(val)) val = /^true$/i.test(val);
+      else if (/^-?\d+(\.\d+)?$/.test(val)) val = Number(val);
+    }
+    parent[key] = val;
+  });
+  return out;
+}
+function cfgGet(obj, dotted) { return dotted.split('.').reduce((a, k) => (a && typeof a === 'object' ? a[k] : undefined), obj); }
+const CONFIG_DEFAULT = [
+  '# إعدادات ليل — الأولوية: متغيرات البيئة > الملف ده > الافتراضي',
+  'server:',
+  '  port: 8787',
+  '  token_required: true',
+  'engine:',
+  '  autostart: false',
+  '  ctx: 2048',
+  'models:',
+  '  dir: ""            # فاضي = bridge/models أو models/ جانب التطبيق',
+  'budget: auto         # auto | full — ميزانية الرام لاختيار الموديل',
+  'browse:',
+  '  allow_private: true # العناوين المحلية مسموحة بقرار المالك',
+  '  require_confirm_from_page: true',
+  'eval:',
+  '  baseline_required: false',
+  'sandbox:',
+  '  enabled: true',
+  ''
+].join('\n');
+function cfgEnsureFile() { try { if (!fs.existsSync(CONFIG_FILE)) fs.writeFileSync(CONFIG_FILE, CONFIG_DEFAULT); } catch (e) {} }
+function cfgLoad() {
+  cfgEnsureFile();
+  let parsed = {}, raw = '';
+  try { raw = fs.readFileSync(CONFIG_FILE, 'utf8'); parsed = yamlParse(raw); } catch (e) {}
+  const pick = (envName, dotted, def) => {
+    const env = process.env[envName];
+    if (env !== undefined && env !== '') return { value: env, source: 'env' };
+    const y = cfgGet(parsed, dotted);
+    if (y !== undefined) return { value: y, source: 'yaml' };
+    return { value: def, source: 'default' };
+  };
+  const cfg = {
+    port: pick('PORT', 'server.port', 8787),
+    ctx: pick('LLM_CTX', 'engine.ctx', 2048),
+    autostart: pick('LEIL_AUTOSTART', 'engine.autostart', false),
+    modelsDir: pick('LEIL_MODELS', 'models.dir', ''),
+    budget: pick('LEIL_BUDGET', 'budget', 'auto'),
+    allowPrivate: pick('LEIL_BROWSE_PRIVATE', 'browse.allow_private', true),
+    requireConfirmFromPage: pick('LEIL_BROWSE_CONFIRM', 'browse.require_confirm_from_page', true),
+    sandbox: pick('LEIL_SANDBOX', 'sandbox.enabled', true),
+    baselineRequired: pick('LEIL_EVAL_BASELINE', 'eval.baseline_required', false),
+    file: CONFIG_FILE
+  };
+  return { parsed: parsed, raw: raw, cfg: cfg };
+}
+const CONFIG = cfgLoad();
+/* ===== معاينة موقع (preview): يفتح مجلد من مساحة العمل على بورت محلي ===== */
+const previews = new Map();
+const PREVIEW_MIME = { '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+  '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/plain; charset=utf-8', '.wasm': 'application/wasm', '.mp4': 'video/mp4', '.mp3': 'audio/mpeg', '.wav': 'audio/wav' };
+function previewStart(dirAbs, rootAbs) {
+  return new Promise((resolve) => {
+    const httpMod = require('http');
+    const id = 'pv-' + crypto.randomBytes(4).toString('hex');
+    const srv = httpMod.createServer((req, res) => {
+      try {
+        const u = new URL(req.url, 'http://127.0.0.1');
+        let rel = decodeURIComponent(u.pathname);
+        if (rel.endsWith('/')) rel += 'index.html';
+        const full = path.resolve(dirAbs, '.' + rel);
+        if (!full.startsWith(path.resolve(dirAbs))) { res.writeHead(403); return res.end('forbidden'); }
+        let target = full;
+        try { if (fs.statSync(target).isDirectory()) target = path.join(target, 'index.html'); } catch (e) {}
+        if (!fs.existsSync(target)) { res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<h1>404</h1><p>مفيش الملف: ' + rel + '</p>'); }
+        const ext = path.extname(target).toLowerCase();
+        res.writeHead(200, { 'Content-Type': PREVIEW_MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+        fs.createReadStream(target).pipe(res);
+      } catch (e) { res.writeHead(500); res.end('error'); }
+    });
+    srv.listen(0, '127.0.0.1', () => {
+      const port = srv.address().port;
+      const rec = { id: id, server: srv, port: port, dir: dirAbs, url: 'http://127.0.0.1:' + port + '/', startedAt: Date.now() };
+      previews.set(id, rec);
+      resolve({ ok: true, id: id, url: rec.url, port: port, dir: path.relative(rootAbs, dirAbs) || '.' });
+    });
+    srv.on('error', (e) => resolve({ ok: false, error: String(e.message || e) }));
+  });
+}
+function previewStop(id) {
+  const rec = previews.get(id);
+  if (!rec) return { ok: false, error: 'معاينة مش موجودة' };
+  try { rec.server.close(); } catch (e) {}
+  previews.delete(id);
+  return { ok: true, id: id };
+}
 /* ===== مختبر التقييم (المرحلة ٨): أي موديل/محوّل جديد لازم يعدي المجموعة قبل الاعتماد ===== */
 const EVAL_DIR = path.join(__dirname, 'eval');
 const EVAL_SET = path.join(EVAL_DIR, 'set.json');
@@ -375,6 +552,56 @@ async function startServer(modelPath) {
   return llmStatus();
 }
 
+/* ===== Model Router (محلي): يختار الموديل/المحرك حسب نوع المهمة والعتاد ===== */
+const ROUTER_TASKS = ['text', 'code', 'vision', 'audio', 'image', 'embed', 'rerank'];
+function listGgufs() {
+  const dirs = [process.env.LEIL_MODELS || path.join(__dirname, 'models'), path.join(__dirname, '..', 'models')];
+  const out = [];
+  for (const d of dirs) {
+    try { fs.readdirSync(d).filter(x => x.toLowerCase().endsWith('.gguf')).forEach(x => out.push({ dir: d, file: x })); } catch (e) {}
+  }
+  return out;
+}
+function ggufSizeGB(p) { try { return Math.round(fs.statSync(p).size / 1073741824 * 100) / 100; } catch (e) { return null; } }
+function detectTask(text) {
+  const t = String(text || '');
+  if (/```|function |const |let |def |class |npm |pytest|git |SELECT |<html|=>|import /.test(t)) return 'code';
+  return 'text';
+}
+function pickModel(task, text) {
+  const avail = listGgufs();
+  const st = readState();
+  const totalGB = Math.round(os.totalmem() / 1073741824 * 10) / 10;
+  const budgetMode = (CONFIG && CONFIG.cfg && CONFIG.cfg.budget && CONFIG.cfg.budget.value) || st.budget || 'auto';
+  const budget = (budgetMode === 'full' || st.budget === 'full') ? 999 : Math.max(2, Math.round(totalGB * 0.6));
+  const named = (re) => avail.filter(a => re.test(a.file));
+  const bySize = (a, b) => (ggufSizeGB(path.join(a.dir, a.file)) || 0) - (ggufSizeGB(path.join(b.dir, b.file)) || 0);
+  const fits = (a) => { const g = ggufSizeGB(path.join(a.dir, a.file)); return g == null || g <= budget; };
+  const t = (task === 'auto' || !task) ? detectTask(text) : task;
+  const rec = (a, why) => ({ ok: true, task: t, model: a ? a.file : null, path: a ? path.join(a.dir, a.file) : null,
+    size_gb: a ? ggufSizeGB(path.join(a.dir, a.file)) : null, budget_gb: budget, why: why });
+  if (t === 'image') return { ok: true, task: t, engine: 'media:sd', model: null, why: 'توليد الصور بيتعمل بمحرك stable-diffusion.cpp في وحدة الميديا، مش بموديل محادثة' };
+  if (t === 'audio') return { ok: true, task: t, engine: 'media:sherpa', model: null, why: 'الصوت (توليد/تفريغ) بيتعمل بمحركات sherpa في وحدة الميديا' };
+  if (t === 'embed') return { ok: true, task: t, engine: 'emb:' + EMB_PORT, model: emb.model ? path.basename(emb.model) : 'qwen3-embedding', why: 'محرك التضمين على بورت منفصل' };
+  if (t === 'rerank') return { ok: true, task: t, engine: 'rerank:' + RERANK_PORT, model: rr.model ? path.basename(rr.model) : 'bge-reranker', why: 'محرك إعادة الترتيب على بورت منفصل' };
+  if (!avail.length) return { ok: false, task: t, model: null, error: 'مفيش موديل .gguf في مجلد الموديلات' };
+  if (t === 'vision') {
+    const vl = named(/vl|vision|llava|minicpm-v/i).filter(fits).sort(bySize);
+    if (vl.length) return rec(vl[0], 'موديل متعدد الوسائط (اسمه فيه vl/vision)');
+    return rec(null, 'مفيش موديل رؤية متاح — محتاج موديل VL (زي qwen2-vl) في مجلد الموديلات');
+  }
+  if (t === 'code') {
+    const code = named(/coder|starcoder|deepseek-coder|qwen2[.]5-coder/i).filter(fits).sort(bySize);
+    if (code.length) return rec(code[code.length - 1], 'موديل مخصص للكود');
+  }
+  const want = st.defaultModel || st.lastModel;
+  const def = avail.find(a => a.file === want);
+  if (def) return rec(def, t === 'code' ? 'مفيش موديل كود مناسب — الموديل الافتراضي' : 'الموديل الافتراضي اللي اختاره المالك');
+  const isVL = (a) => /vl|vision|llava|minicpm-v/i.test(a.file);
+  const fit = avail.filter(fits).filter(a => !isVL(a)).sort(bySize);
+  if (fit.length) return rec(fit[fit.length - 1], 'أكبر موديل بيدخل في ميزانية الرام (' + budget + ' جيجا)');
+  return rec(avail.sort(bySize)[0], 'مفيش موديل بيدخل الميزانية — الأصغر');
+}
 function findGguf() {
   const dirs = [process.env.LEIL_MODELS || path.join(__dirname, 'models'), path.join(__dirname, '..', 'models')];
   const st = readState();
@@ -1032,7 +1259,12 @@ async function handle(req, res) {
       diskFreeGB: diskFreeGB(MODELS_DIR), download: dlStatus(), state: readState() });
     const mutating = ['start', 'stop', 'dlstart', 'download', 'dlpause', 'dlresume', 'dlcancel', 'cancel', 'default'].some(k => u.searchParams.has(k));
     if (mutating && !tokenOk(req)) return j({ error: 'token' }, 403);
-    if (u.searchParams.has('start')) { const m = u.searchParams.get('model'); const g = m ? path.join(MODELS_DIR, path.basename(m)) : findGguf(); return j(await startServer(g)); }
+    if (u.searchParams.has('start')) {
+      const m = u.searchParams.get('model');
+      const pick = pickModel(u.searchParams.get('task') || 'auto', '');
+      const g = m ? path.join(MODELS_DIR, path.basename(m)) : (pick.path || findGguf());
+      return j(Object.assign({ router: pick }, await startServer(g)));
+    }
     if (u.searchParams.has('stop')) { stopServer(); return j({ stopped: true }); }
     if (u.searchParams.has('dlstatus') || u.searchParams.has('status')) return j(dlStatus());
     if (u.searchParams.has('dlstart') || u.searchParams.has('download')) {
@@ -1056,7 +1288,9 @@ async function handle(req, res) {
     req.on('data', c => { raw += c; if (raw.length > 4e6) req.destroy(); });
     req.on('end', async () => {
       let body = {}; try { body = JSON.parse(raw || '{}'); } catch (e) {}
-      const modelPath = body.model ? path.join(MODELS_DIR, path.basename(body.model)) : findGguf();
+      const lastUser = (Array.isArray(body.messages) ? body.messages : []).filter(m => m && m.role === 'user').slice(-1)[0];
+      const pick = pickModel(body.task || 'auto', lastUser ? lastUser.content : '');
+      const modelPath = body.model ? path.join(MODELS_DIR, path.basename(body.model)) : (pick.path || findGguf());
       const st = await startServer(modelPath);
       if (!st.ready) {
         res.writeHead(200, Object.assign({ 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive' }, cors));
@@ -1189,7 +1423,7 @@ async function handle(req, res) {
       if (!id) return jj({ ok: false, error: 'لازم id' }, 400);
       audit({ tool: 'secret', id: id, op: b.op || 'set' });
       if (b.op === 'del') return jj({ ok: secSet(id, ''), ids: Object.keys(secLoad()) });
-      if (b.op === 'set') return jj({ ok: secSet(id, String(b.key || '')), ids: Object.keys(secLoad()) });
+      if (b.op === 'set') return jj({ ok: secSet(id, String(b.key != null ? b.key : (b.value != null ? b.value : ''))), ids: Object.keys(secLoad()) });
       return jj({ ok: false, error: 'op غير معروف' }, 400);
     });
     return;
@@ -1332,6 +1566,116 @@ async function handle(req, res) {
       return jj({ error: 'op غير معروف' }, 400);
     } catch (e) { return jj({ error: String(e.message || e) }, 400); }
   }
+  if (u.pathname.indexOf('/api/google') === 0) {
+    const cors = Object.assign(corsFor(req), { 'Access-Control-Allow-Headers': 'Content-Type, X-Leil-Token', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' });
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    const jj = (o, c) => { res.writeHead(c || 200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors)); res.end(JSON.stringify(o)); };
+    if (!tokenOk(req)) return jj({ error: 'token' }, 403);
+    const creds = googleCreds();
+    if (u.pathname === '/api/google/status') {
+      const t = googleToken();
+      return jj({ ok: true, configured: !!(creds.id && creds.secret), has_token: !!t,
+        providers: Object.keys(GOOGLE_SCOPES), scopes: GOOGLE_SCOPES, redirect: GOOGLE_REDIRECT,
+        token_expires: t ? new Date(t.expires_at).toISOString() : null, token_scope: t ? t.scope : null,
+        needs_from_owner: (creds.id && creds.secret) ? [] : ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'] });
+    }
+    if (u.pathname === '/api/google/auth') {
+      const out = googleAuthUrl(u.searchParams.get('provider') || 'gmail');
+      return jj(out, out.ok ? 200 : 400);
+    }
+    if (u.pathname === '/api/google/token') {
+      const tok = await googleAccessToken();
+      return jj({ ok: !!tok, access_token: tok || null });
+    }
+    if (u.pathname === '/api/google/callback') {
+      const code = u.searchParams.get('code');
+      const state = u.searchParams.get('state');
+      if (!code) return jj({ ok: false, error: 'مفيش code' }, 400);
+      if (state !== googlePkce.state) return jj({ ok: false, error: 'state مش مطابق (حماية CSRF)' }, 400);
+      const out = await googleExchange(code);
+      return jj(out, out.ok ? 200 : 400);
+    }
+    return jj({ ok: false, error: 'مسار جوجل غير معروف' }, 404);
+  }
+  if (u.pathname === '/api/system') {
+    const cors = Object.assign(corsFor(req), { 'Access-Control-Allow-Headers': 'Content-Type, X-Leil-Token', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' });
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    const jj = (o, c) => { res.writeHead(c || 200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors)); res.end(JSON.stringify(o)); };
+    if (!tokenOk(req)) return jj({ error: 'token' }, 403);
+    const isWin = process.platform === 'win32';
+    let adbOk = false;
+    try { adbOk = require('child_process').spawnSync('adb', ['version'], { timeout: 4000 }).status === 0; } catch (e) { adbOk = false; }
+    const caps = {
+      platform: process.platform,
+      windows_ui: { supported: isWin, how: 'UI Automation رسمي عبر PowerShell (bridge/win/winui.ps1)',
+        actions: isWin ? ['windows', 'focus', 'keys', 'click'] : [], note: isWin ? '' : 'محتاج تشغيل ليل على ويندوز' },
+      android: { supported: false, how: 'ADB للتطوير بس — مفيش تحكم حر في تطبيقات أندرويد', adb: adbOk,
+        note: 'البديل الحقيقي: Intents وإجراءات معلنة، مش تحكم كامل' }
+    };
+    if (req.method === 'GET') return jj({ ok: true, capabilities: caps });
+    let raw = '';
+    req.on('data', c => { raw += c; if (raw.length > 200000) req.destroy(); });
+    req.on('end', () => {
+      let b = {}; try { b = JSON.parse(raw || '{}'); } catch (e) {}
+      const op = String(b.op || '');
+      if (['windows', 'focus', 'keys', 'click'].indexOf(op) < 0) return jj({ ok: false, error: 'op غير معروف (windows|focus|keys|click)' }, 400);
+      if (!isWin) return jj({ ok: false, level: 3, error: 'التحكم في واجهة ويندوز مش متاح على ' + process.platform + ' — بيشتغل لما ليل يشتغل على ويندوز.', capabilities: caps.windows_ui }, 501);
+      if ((op === 'keys' || op === 'click') && b.approved !== true) return jj({ ok: false, needsApproval: true, level: 3, explain: 'التحكم في نافذة تانية على جهازك — محتاج موافقة صريحة.' }, 428);
+      const ps = path.join(__dirname, 'win', 'winui.ps1');
+      if (!fs.existsSync(ps)) return jj({ ok: false, error: 'سكريبت التحكم مش موجود' }, 500);
+      const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ps, '-Action', op];
+      if (b.title) args.push('-Title', String(b.title).slice(0, 120));
+      if (b.keys) args.push('-Keys', String(b.keys).slice(0, 200));
+      if (b.name) args.push('-Name', String(b.name).slice(0, 120));
+      const r = require('child_process').spawnSync('powershell.exe', args, { timeout: 20000, encoding: 'utf8' });
+      const out = String((r.stdout || '') + (r.stderr || '')).trim();
+      audit({ tool: 'win_ui', op: op, ok: r.status === 0, title: b.title || '' });
+      let parsed = null; try { parsed = JSON.parse(out.split('\n').filter(Boolean).pop()); } catch (e) {}
+      return jj({ ok: r.status === 0, op: op, result: parsed, raw: parsed ? undefined : out.slice(0, 800) });
+    });
+    return;
+  }
+  if (u.pathname === '/api/config') {
+    const cors = Object.assign(corsFor(req), { 'Access-Control-Allow-Headers': 'Content-Type, X-Leil-Token' });
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    if (!tokenOk(req)) { res.writeHead(403, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors)); return res.end(JSON.stringify({ error: 'token' })); }
+    const eff = {};
+    Object.keys(CONFIG.cfg).forEach(k => { if (k !== 'file') eff[k] = CONFIG.cfg[k]; });
+    res.writeHead(200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors));
+    return res.end(JSON.stringify({ ok: true, file: CONFIG_FILE, effective: eff, yaml: CONFIG.raw }));
+  }
+  if (u.pathname === '/api/preview') {
+    const cors = Object.assign(corsFor(req), { 'Access-Control-Allow-Headers': 'Content-Type, X-Leil-Token', 'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS' });
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    const jj = (o, c) => { res.writeHead(c || 200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors)); res.end(JSON.stringify(o)); };
+    if (!tokenOk(req)) return jj({ error: 'token' }, 403);
+    const FSROOT = process.env.LEIL_FS_ROOT || path.join(__dirname, 'workspace');
+    if (req.method === 'GET') return jj({ ok: true, previews: Array.from(previews.values()).map(p => ({ id: p.id, url: p.url, port: p.port, dir: path.relative(FSROOT, p.dir), startedAt: p.startedAt })) });
+    if (req.method === 'DELETE') { return jj(previewStop(u.searchParams.get('id'))); }
+    let raw = '';
+    req.on('data', c => { raw += c; if (raw.length > 200000) req.destroy(); });
+    req.on('end', async () => {
+      let b = {}; try { b = JSON.parse(raw || '{}'); } catch (e) {}
+      if (b.op === 'stop') return jj(previewStop(b.id));
+      const rel = String(b.path || '.').replace(/^\/+/, '');
+      const dirAbs = path.resolve(FSROOT, rel);
+      if (!dirAbs.startsWith(path.resolve(FSROOT))) return jj({ ok: false, error: 'المسار بره مساحة العمل' }, 400);
+      if (!fs.existsSync(dirAbs) || !fs.statSync(dirAbs).isDirectory()) return jj({ ok: false, error: 'المجلد مش موجود: ' + rel }, 400);
+      const out = await previewStart(dirAbs, FSROOT);
+      if (out.ok) audit({ tool: 'preview', dir: out.dir, port: out.port });
+      return jj(out, out.ok ? 200 : 400);
+    });
+    return;
+  }
+  if (u.pathname === '/api/router') {
+    const cors = Object.assign(corsFor(req), { 'Access-Control-Allow-Headers': 'Content-Type, X-Leil-Token' });
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    if (!tokenOk(req)) { res.writeHead(403, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors)); return res.end(JSON.stringify({ error: 'token' })); }
+    const task = u.searchParams.get('task') || 'auto';
+    const text = u.searchParams.get('text') || '';
+    res.writeHead(200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors));
+    return res.end(JSON.stringify(Object.assign({ tasks: ROUTER_TASKS }, pickModel(task, text))));
+  }
   if (u.pathname === '/api/eval' || u.pathname === '/api/eval/run') {
     const cors = Object.assign(corsFor(req), { 'Access-Control-Allow-Headers': 'Content-Type, X-Leil-Token', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' });
     if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
@@ -1348,6 +1692,28 @@ async function handle(req, res) {
     req.on('end', async () => {
       let b = {}; try { b = JSON.parse(raw || '{}'); } catch (e) {}
       if (u.pathname === '/api/eval/run' && !b.op) b.op = 'run';
+      if (b.op === 'compare') {
+        const hist = evalHistRead();
+        if (hist.length < 2) return jj({ ok: false, error: 'محتاج نتيجتين على الأقل للمقارنة' }, 400);
+        const cur = hist[hist.length - 1], prev = hist[hist.length - 2];
+        const byId = {};
+        (prev.items || []).forEach(i => { byId[i.id] = i.pass; });
+        const items = (cur.items || []).map(i => ({ id: i.id, pass: i.pass, was: byId[i.id] === undefined ? null : byId[i.id],
+          changed: byId[i.id] === undefined ? null : (byId[i.id] !== i.pass) }));
+        const fixed = items.filter(i => i.changed && i.pass).map(i => i.id);
+        const broke = items.filter(i => i.changed && !i.pass).map(i => i.id);
+        return jj({ ok: true, compare: { cur: { ts: cur.ts, model: cur.model, score: cur.score },
+          prev: { ts: prev.ts, model: prev.model, score: prev.score }, delta: cur.score - prev.score, fixed: fixed, broke: broke, items: items } });
+      }
+      if (b.op === 'rollback') {
+        const base = evalBaseRead();
+        if (!base || !base.model) return jj({ ok: false, error: 'مفيش أساس معتمد ترجع له' }, 400);
+        const before = readState().defaultModel || null;
+        writeState({ defaultModel: base.model, lastModel: base.model });
+        try { stopServer(); } catch (e) {}
+        audit({ tool: 'eval_rollback', from: before, to: base.model, baseline_score: base.score });
+        return jj({ ok: true, rolled_back_to: base.model, was: before, baseline: base });
+      }
       if (b.op === 'accept') {
         const hist = evalHistRead();
         const last = hist[hist.length - 1];
