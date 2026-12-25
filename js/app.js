@@ -1643,7 +1643,7 @@
   }
 
   /* لوحة الأمان: خزنة المفاتيح + آخر سجل تدقيق + سياسة الأدوات */
-  let SECP = { audit: [], vaultIds: [], loaded: false };
+  let SECP = { audit: [], vaultIds: [], snaps: [], loaded: false };
   async function secLoad() {
     try {
       const a = await (await fetch(bridgeBase() + '/api/audit?tail=8')).json();
@@ -1653,14 +1653,29 @@
       const v = await (await fetch(bridgeBase() + '/api/secrets')).json();
       SECP.vaultIds = v.ids || [];
     } catch (e) { SECP.vaultIds = []; }
+    try {
+      const sn = await (await fetch(bridgeBase() + '/api/fs?op=snapshots')).json();
+      SECP.snaps = sn.items || [];
+    } catch (e) { SECP.snaps = []; }
     SECP.loaded = true;
+  }
+  function snapBlock() {
+    const items = (SECP.snaps || []).slice(0, 6);
+    if (!items.length) return '<div style="margin-top:8px"><b class="small">النسخ قبل التعديل</b><div class="small">مفيش تعديلات محفوظة لسه — أي ملف الوكيل بيعدله بياخد نسخة الأول.</div></div>';
+    const rows = items.map(function (x) {
+      const t = String(x.ts || '').replace('T', ' ').slice(0, 16);
+      return '<div class="row-inline" style="justify-content:space-between;gap:8px;align-items:center">' +
+        '<span class="small">' + esc(t) + ' · ' + esc(x.path) + ' · ' + esc(String(x.bytes || 0)) + ' بايت</span>' +
+        '<button class="mini" data-act="sec-undo" data-id="' + esc(x.id) + '">استرجاع</button></div>';
+    }).join('');
+    return '<div style="margin-top:8px"><b class="small">النسخ قبل التعديل</b>' + rows + '</div>';
   }
   function securityHTML() {
     if (!NATIVE.available) return '';
     if (!SECP.loaded) { secLoad().then(function () { if (view === 'settings' || view === 'more') render(); }); }
     const rows = (SECP.audit || []).slice(-6).reverse().map(function (r) {
       const t = String(r.ts || '').replace('T', ' ').slice(11, 16);
-      const what = r.tool === 'run_code' ? 'تشغيل كود' : r.tool === 'write_file' ? 'كتابة ملف' : r.tool === 'git' ? 'git' : r.tool === 'run_tests' ? 'اختبارات' : r.tool === 'secret' ? 'خزنة' : (r.tool || '؟');
+      const what = r.tool === 'run_code' ? 'تشغيل كود' : r.tool === 'write_file' ? 'كتابة ملف' : r.tool === 'git' ? 'git' : r.tool === 'run_tests' ? 'اختبارات' : r.tool === 'secret' ? 'خزنة' : r.tool === 'snapshot' ? 'نسخة قبل التعديل' : r.tool === 'rollback' ? 'استرجاع' : (r.tool || '؟');
       return '<div class="small">' + esc(t) + ' · ' + esc(what) + (r.path ? ' · ' + esc(r.path) : '') + (r.id ? ' · ' + esc(r.id) : '') + '</div>';
     }).join('') || '<div class="small">مفيش عمليات مسجلة لسه.</div>';
     return '<div class="card"><h3>الأمان<span class="st">مباشر</span></h3>' +
@@ -1668,6 +1683,7 @@
       '<p class="small"><b>تنفيذ الكود:</b> معزول (bwrap على لينكس، sandbox-exec على ماك، بلا عزل على ويندوز) + مهلة ١٠ ثواني.</p>' +
       '<p class="small"><b>التصفح:</b> أي عنوان — بس اللي جاي من محتوى صفحة لازم تأكيدك.</p>' +
       '<div style="margin-top:6px"><b class="small">آخر العمليات</b>' + rows + '</div>' +
+      snapBlock() +
       '<div class="row-inline" style="margin-top:8px"><button class="mini" data-act="sec-refresh">حدّث</button></div></div>';
   }
 
@@ -2958,6 +2974,14 @@
         }).catch(function (e) { if (out) out.textContent = '✗ ' + String(e.message || e).slice(0, 60); });
     }
     else if (act === 'sec-refresh') { SECP.loaded = false; secLoad().then(function () { render(); toast('اتحدّث'); }); }
+    else if (act === 'sec-undo') {
+      fetch(bridgeBase() + '/api/fs?op=rollback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: id }) })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          toast(j.ok ? ('رجعت «' + j.path + '» لنسخة ' + j.restored) : ('✗ ' + (j.error || 'فشل')));
+          SECP.loaded = false; secLoad().then(function () { render(); });
+        }).catch(function (e) { toast('✗ ' + String(e.message || e).slice(0, 60)); });
+    }
     else if (act === 'native-refresh') { toast('بنفحص الجسر…'); probeNative().then(function (n) { toast(n.ready ? 'المحرك شغال: ' + (n.model || '') : (n.err || 'مش شغال')); }); }
     else if (act === 'native-start') {
       toast('بنشغّل llama.cpp…');

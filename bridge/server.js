@@ -48,6 +48,43 @@ function audit(rec) {
   try { fs.appendFileSync(AUDIT_FILE, JSON.stringify(Object.assign({ ts: new Date().toISOString() }, rec)) + '\n', { mode: 0o600 }); } catch (e) {}
 }
 
+/* ===== نسخ قبل التعديل (Rollback) — أي كتابة فوق ملف موجود بتاخد نسخة الأول ===== */
+const SNAP_DIR = process.env.LEIL_SNAPS || path.join(__dirname, '.snapshots');
+const SNAP_INDEX = path.join(SNAP_DIR, 'index.json');
+const SNAP_MAX_PER_FILE = 20;
+function snapIndexRead() { try { return JSON.parse(fs.readFileSync(SNAP_INDEX, 'utf8')); } catch (e) { return { items: [] }; } }
+function snapIndexWrite(o) { try { fs.mkdirSync(SNAP_DIR, { recursive: true }); fs.writeFileSync(SNAP_INDEX, JSON.stringify(o)); return true; } catch (e) { return false; } }
+function snapHash(t) { return crypto.createHash('sha256').update(String(t)).digest('hex'); }
+function snapTake(rel, prevText, why) {
+  try {
+    const idx = snapIndexRead();
+    const h = snapHash(prevText);
+    const mine = idx.items.filter(x => x.path === rel);
+    if (mine.length && mine[mine.length - 1].sha === h) return null; // نفس المحتوى — مفيش داعي لتكرار
+    const ts = new Date().toISOString();
+    const id = 'snap-' + ts.replace(/[-:.TZ]/g, '').slice(0, 14) + '-' + crypto.randomBytes(3).toString('hex');
+    fs.mkdirSync(SNAP_DIR, { recursive: true });
+    fs.writeFileSync(path.join(SNAP_DIR, id + '.bak'), prevText, 'utf8');
+    idx.items.push({ id: id, path: rel, ts: ts, bytes: Buffer.byteLength(String(prevText)), sha: h, why: why || 'write', file: id + '.bak' });
+    const byPath = {};
+    idx.items.forEach(it => { (byPath[it.path] = byPath[it.path] || []).push(it); });
+    const keep = [];
+    Object.keys(byPath).forEach(k => { keep.push.apply(keep, byPath[k].slice(-SNAP_MAX_PER_FILE)); });
+    idx.items = keep.sort((a, b) => (a.ts < b.ts ? -1 : 1));
+    snapIndexWrite(idx);
+    return idx.items.filter(x => x.id === id)[0] || null;
+  } catch (e) { return null; }
+}
+function snapList(rel) {
+  const items = snapIndexRead().items.filter(x => !rel || x.path === rel);
+  return items.slice(-100).reverse();
+}
+function snapRead(id) {
+  const it = snapIndexRead().items.filter(x => x.id === id)[0];
+  if (!it) return null;
+  try { return { item: it, text: fs.readFileSync(path.join(SNAP_DIR, it.file), 'utf8') }; } catch (e) { return null; }
+}
+
 const MIME = { '.html':'text/html; charset=utf-8', '.js':'text/javascript; charset=utf-8', '.css':'text/css; charset=utf-8',
   '.json':'application/json; charset=utf-8', '.webmanifest':'application/manifest+json', '.png':'image/png', '.jpg':'image/jpeg',
   '.svg':'image/svg+xml', '.md':'text/plain; charset=utf-8' };
@@ -1171,9 +1208,46 @@ async function handle(req, res) {
           if (!target) return jj({ error: 'المسار بره المجلد المسموح' }, 400);
           try {
             fs.mkdirSync(path.dirname(target), { recursive: true });
-            fs.writeFileSync(target, String(b.text || ''), 'utf8');
-            audit({ tool: 'write_file', path: path.relative(ROOTFS, target), bytes: Buffer.byteLength(String(b.text || '')) });
-            return jj({ ok: true, path: path.relative(ROOTFS, target), bytes: Buffer.byteLength(String(b.text || '')) });
+            const rel = path.relative(ROOTFS, target);
+            const nextText = String(b.text || '');
+            let prevText = null;
+            try { if (fs.existsSync(target)) prevText = fs.readFileSync(target, 'utf8'); } catch (e) {}
+            let snap = null;
+            if (prevText != null && prevText !== nextText) { snap = snapTake(rel, prevText, 'write'); if (snap) audit({ tool: 'snapshot', path: rel, id: snap.id }); }
+            fs.writeFileSync(target, nextText, 'utf8');
+            audit({ tool: 'write_file', path: rel, bytes: Buffer.byteLength(nextText) });
+            return jj({ ok: true, path: rel, bytes: Buffer.byteLength(nextText), snapshot: snap ? snap.id : null });
+          } catch (e) { return jj({ ok: false, error: String(e.message || e) }, 400); }
+        });
+        return;
+      }
+      if (op === 'snapshots') {
+        let rel = '';
+        if (u.searchParams.get('path')) { const t = safe(u.searchParams.get('path')); if (!t) return jj({ error: 'المسار بره المجلد المسموح' }, 400); rel = path.relative(ROOTFS, t); }
+        const items = snapList(rel);
+        return jj({ ok: true, dir: SNAP_DIR, count: items.length, items: items });
+      }
+      if (op === 'rollback') {
+        let raw = '';
+        req.on('data', c => { raw += c; if (raw.length > 200000) req.destroy(); });
+        req.on('end', () => {
+          let b = {}; try { b = JSON.parse(raw || '{}'); } catch (e) {}
+          let id = b.id || null;
+          let rel = null;
+          if (b.path) { const t = safe(b.path); if (!t) return jj({ ok: false, error: 'المسار بره المجلد المسموح' }, 400); rel = path.relative(ROOTFS, t); }
+          if (!id && rel) { const l = snapList(rel); if (!l.length) return jj({ ok: false, error: 'مفيش نسخة محفوظة للملف ده' }, 404); id = l[0].id; }
+          if (!id) return jj({ ok: false, error: 'لازم id= أو path=' }, 400);
+          const r = snapRead(id);
+          if (!r) return jj({ ok: false, error: 'النسخة مش موجودة' }, 404);
+          const target = safe(r.item.path);
+          if (!target) return jj({ ok: false, error: 'مسار النسخة بره المجلد المسموح' }, 400);
+          try {
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            let cur = null; try { if (fs.existsSync(target)) cur = fs.readFileSync(target, 'utf8'); } catch (e) {}
+            const back = (cur != null && cur !== r.text) ? snapTake(r.item.path, cur, 'rollback') : null;
+            fs.writeFileSync(target, r.text, 'utf8');
+            audit({ tool: 'rollback', path: r.item.path, restored: id, undo: back ? back.id : null });
+            return jj({ ok: true, path: r.item.path, restored: id, restored_ts: r.item.ts, undo_snapshot: back ? back.id : null, bytes: Buffer.byteLength(r.text) });
           } catch (e) { return jj({ ok: false, error: String(e.message || e) }, 400); }
         });
         return;
