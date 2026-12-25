@@ -16,7 +16,17 @@ const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const edge = require('./edge-tts');
+/* صوت مصري محلي (F5/Habibi EGY) — ملف مستقل، لو مش موجود بنرجع لـsherpa */
+let egyTts = null;
+try { egyTts = require('./tts-xtts.js'); } catch (e) { egyTts = null; }
+/* لازم نتأكد إن بيئة بايثون موجودة قبل أي نداء — لو مش موجودة، spawn بيرمي 'error'
+   غير ملتقط وبيوقّع الجسر كله. بنتحقق الأول وبنرجع لـsherpa بهدوء. */
+function egyReady() {
+  if (!egyTts) return false;
+  const py = process.env.EGY_TTS_PYTHON || path.join(__dirname, '..', 'tools', 'egy-tts', 'venv',
+    process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+  return has(py);
+}
 
 const ROOT = __dirname;
 const BIN = path.join(ROOT, 'bin', process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux');
@@ -52,11 +62,6 @@ const CATALOG = {
     kind: 'asr', label: 'تفريغ — متوسط (١٥٩ ميجا)', license: 'MIT (whisper)',
     archive: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-base.tar.bz2',
     size: 207557382, dir: 'sherpa-onnx-whisper-base', note: 'الافتراضي'
-  },
-  espeak: {
-    kind: 'engine', label: 'بيانات النطق espeak-ng (٧ ميجا)', license: 'GPL-3.0 (espeak-ng)',
-    archive: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/espeak-ng-data.tar.bz2',
-    size: 7252012, extractTo: 'sherpa/espeak-ng-data', note: 'لازم لصوت كرم/نبرة المحلي'
   },
   sd_turbo: {
     kind: 'image', label: 'صور — SD-Turbo (١.٨ جيجا، خطوة واحدة)', license: 'Stability AI Community (مجاني للاستخدام الشخصي)',
@@ -114,6 +119,31 @@ function readBody(req, limit) {
 const stamp = () => new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
 const safeName = (s) => String(s || '').replace(/[^\w.\-]/g, '').slice(0, 60) || 'file';
 
+
+/* F5 المصري بيشوّه الجمل الأقصر من ~٣ ثواني → بنضم الجمل القصيرة لبعضها قبل التوليد */
+function mergeShortSentences(text, minChars) {
+  minChars = minChars || 45;
+  const parts = String(text).split(/(?<=[.!?؟،؛])\s+/).map((x) => x.trim()).filter(Boolean);
+  const out = [];
+  let buf = '';
+  for (const p of parts) {
+    buf = buf ? buf + ' ' + p : p;
+    if (buf.length >= minChars) { out.push(buf); buf = ''; }
+  }
+  if (buf) { if (out.length) out[out.length - 1] += ' ' + buf; else out.push(buf); }
+  return out;
+}
+/* دمج WAV بنفس الصيغة (24kHz mono 16-bit) من غير ffmpeg */
+function concatWav(bufs) {
+  if (bufs.length === 1) return bufs[0];
+  const hdr = bufs[0].subarray(0, 44);
+  const body = Buffer.concat(bufs.map((b) => b.subarray(44)));
+  const h = Buffer.from(hdr);
+  h.writeUInt32LE(36 + body.length, 4);
+  h.writeUInt32LE(body.length, 40);
+  return Buffer.concat([h, body]);
+}
+
 /* ---------- محركات الصوت ---------- */
 function sherpaRoot() {
   const p = path.join(MODELS, 'sherpa');
@@ -123,6 +153,15 @@ function ttsModelDir(id) {
   const c = CATALOG[id] || CATALOG.tts_kareem;
   return path.join(MODELS, c.dir);
 }
+/* بيانات espeak الكاملة (phondata + phontab + phonindex) — حزم الموديلات ساعات بتنزل ناقصة */
+function espeakComplete(d) {
+  return !!d && has(path.join(d, 'phondata')) && has(path.join(d, 'phontab')) && has(path.join(d, 'phonindex'));
+}
+function sharedEspeak() {
+  const shared = path.join(MODELS, 'espeak-ng-data');
+  if (espeakComplete(shared)) return shared;
+  return null;
+}
 function findTtsFiles(dir) {
   let names = [];
   try { names = fs.readdirSync(dir); } catch (e) { return null; }
@@ -130,14 +169,27 @@ function findTtsFiles(dir) {
   if (!onnx) return null;
   const tok = names.find((n) => n === 'tokens.txt');
   const voices = names.find((n) => n === 'voices.bin');
-  let espeak = null;
-  for (const c of [path.join(dir, 'espeak-ng-data'), path.join(sherpaRoot(), 'espeak-ng-data')]) {
-    if (has(path.join(c, 'phonindex'))) { espeak = c; break; }
-  }
+  const own = path.join(dir, 'espeak-ng-data');
+  const espeak = espeakComplete(own) ? own : (sharedEspeak() || (has(own) ? own : null));
   return { onnx: path.join(dir, onnx), tokens: tok ? path.join(dir, tok) : null, voices: voices ? path.join(dir, voices) : null, espeak };
 }
 
 async function localTts(text, opts) {
+  // ١) المصري المحلي (F5) الأول
+  if (egyReady() && opts.engine !== 'sherpa') {
+    try {
+      const chunks = mergeShortSentences(text, 45);
+      const bufs = [];
+      for (const c of chunks) bufs.push(await egyTts.synthesize(c));
+      const wav = concatWav(bufs);
+      const f = path.join(OUT, 'tts-' + stamp() + '-' + crypto.randomBytes(3).toString('hex') + '.wav');
+      fs.writeFileSync(f, wav);
+      return { ok: true, file: f, engine: 'egy-f5', chunks: bufs.length };
+    } catch (e) {
+      if (opts.engine === 'egy') return { ok: false, error: 'صوت F5 المصري فشل: ' + String(e.message || e).slice(0, 200) };
+    }
+  }
+  if (opts.engine === 'egy') return { ok: false, error: 'صوت F5 المصري مش متسطّب (محتاج setup_egy_tts.sh وبايثون ٣.١١+)' };
   const bin = path.join(sherpaRoot(), 'bin', process.platform === 'win32' ? 'sherpa-onnx-offline-tts.exe' : 'sherpa-onnx-offline-tts');
   if (!has(bin)) return { ok: false, error: 'محرك الصوت المحلي مش متحمّل (حمّل sherpa من صفحة الميديا)' };
   const id = opts.voice && CATALOG[opts.voice] && CATALOG[opts.voice].kind === 'tts' ? opts.voice : 'tts_kareem';
@@ -165,18 +217,7 @@ async function tts(text, opts) {
   text = String(text || '').trim();
   if (!text) return { ok: false, error: 'مفيش نص' };
   if (text.length > 1200) text = text.slice(0, 1200);
-  const wantLocal = opts.engine === 'local' || opts.offline === true;
-  if (!wantLocal) {
-    const e = await edge.synth(text, opts.voice && String(opts.voice).startsWith('ar-') ? opts.voice : 'ar-EG-ShakirNeural', { rate: opts.rate });
-    if (e.ok) {
-      const mp3 = path.join(OUT, 'tts-' + stamp() + '-' + crypto.randomBytes(3).toString('hex') + '.mp3');
-      fs.writeFileSync(mp3, e.mp3);
-      return { ok: true, file: mp3, engine: 'edge:' + (opts.voice || 'ar-EG-ShakirNeural'), bytes: e.bytes };
-    }
-    if (opts.strictOnline) return { ok: false, error: e.error };
-    const loc = await localTts(text, opts);
-    return Object.assign(loc, { fellBackFrom: e.error });
-  }
+  // محلي بحت: F5 المصري ← sherpa. مفيش أي خدمة برا (قرار عمرو).
   return localTts(text, opts);
 }
 
@@ -229,29 +270,36 @@ async function video(op) {
   op = op || {};
   const kind = String(op.op || '');
   const pick = (p) => String(p || '');
+  const extOf = (p) => { const m = /\.[A-Za-z0-9]{1,5}$/.exec(String(p || '')); return m ? m[0].toLowerCase() : ''; };
   const outs = () => path.join(OUT, 'vid-' + stamp() + '-' + crypto.randomBytes(3).toString('hex') + (op.ext || '.mp4'));
   if (kind === 'cut') {
+    if (!op.ext) op.ext = extOf(op.input) || '.mp4';
     const out = outs();
     const r = await run(ffmpeg(), ['-y', '-v', 'error', '-ss', String(op.start || 0), '-i', pick(op.input),
       ...(op.duration ? ['-t', String(op.duration)] : []), '-c', 'copy', out], { timeout: 300000 });
     return r.ok ? { ok: true, file: out, ms: r.ms } : { ok: false, error: r.err.slice(-300) };
   }
   if (kind === 'convert') {
+    const a = (op.args || []).join(' ');
+    if (!op.ext) op.ext = /libmp3lame|libshine/.test(a) ? '.mp3' : /libopus/.test(a) ? '.ogg' : /libvorbis/.test(a) ? '.ogg' : /aac/.test(a) ? '.m4a' : extOf(op.input) || '.mp4';
     const out = outs();
     const r = await run(ffmpeg(), ['-y', '-v', 'error', '-i', pick(op.input), ...(op.args || []), out], { timeout: 600000 });
     return r.ok ? { ok: true, file: out, ms: r.ms } : { ok: false, error: r.err.slice(-300) };
   }
   if (kind === 'extract-audio') {
+    if (!op.ext) op.ext = (op.codec === 'libmp3lame') ? '.mp3' : (op.codec === 'libopus') ? '.ogg' : '.m4a';
     const out = outs();
     const r = await run(ffmpeg(), ['-y', '-v', 'error', '-i', pick(op.input), '-vn', '-c:a', op.codec || 'aac', '-b:a', '128k', out], { timeout: 300000 });
     return r.ok ? { ok: true, file: out, ms: r.ms } : { ok: false, error: r.err.slice(-300) };
   }
   if (kind === 'mux') {
+    if (!op.ext) op.ext = extOf(op.video) || '.mp4';
     const out = outs();
     const r = await run(ffmpeg(), ['-y', '-v', 'error', '-i', pick(op.video), '-i', pick(op.audio), '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-shortest', out], { timeout: 600000 });
     return r.ok ? { ok: true, file: out, ms: r.ms } : { ok: false, error: r.err.slice(-300) };
   }
   if (kind === 'concat') {
+    if (!op.ext && op.inputs && op.inputs[0]) op.ext = extOf(op.inputs[0]);
     const list = path.join(OUT, 'list-' + stamp() + '.txt');
     fs.writeFileSync(list, (op.inputs || []).map((p) => "file '" + String(p).replace(/'/g, "'\\''") + "'").join('\n'));
     const out = outs();
@@ -277,7 +325,7 @@ async function video(op) {
     for (let i = 0; i < shots.length; i++) {
       const c = path.join(OUT, 'clip-' + stamp() + '-' + i + '.mp4');
       const d = Math.max(0.5, Number(shots[i].duration) || 3);
-      const zoom = shots[i].zoom === false ? '' : `,zoompan=z='min(zoom+0.0008,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${W}x${H}:fps=${FPS}`;
+      const zoom = shots[i].zoom === false ? '' : `,zoompan=z='min(zoom+0.0005,1.06)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${W}x${H}:fps=${FPS}`;
       const r = await run(ffmpeg(), ['-y', '-v', 'error', '-loop', '1', '-framerate', String(FPS), '-i', String(shots[i].image), '-t', String(d),
         '-vf', `scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H}${zoom},format=yuv420p`,
         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', c], { timeout: 300000 });
@@ -300,35 +348,6 @@ async function video(op) {
   return { ok: false, error: 'عملية غير معروفة: ' + kind };
 }
 
-
-/* ---------- فك الضغط بعد التحميل (كان ناقص: التحميل كان بينزل الأرشيف ومش بيفكّه) ---------- */
-function unpack(id) {
-  const c = CATALOG[id];
-  if (!c || !c.archive) return { ok: true, skipped: true };
-  const name = path.basename(new URL(c.archive).pathname);
-  const file = path.join(MODELS, name);
-  if (!has(file)) return { ok: false, error: 'الأرشيف مش موجود' };
-  const dest = c.extractTo ? path.join(MODELS, c.extractTo) : (c.dir ? path.join(MODELS, c.dir) : path.join(MODELS, id));
-  const tmp = dest + '.tmp-' + crypto.randomBytes(3).toString('hex');
-  try { fs.mkdirSync(tmp, { recursive: true }); } catch (e) { return { ok: false, error: e.message }; }
-  const r = require('child_process').spawnSync('tar', ['-xjf', file, '-C', tmp], { stdio: 'ignore' });
-  if (r.status !== 0) { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {} return { ok: false, error: 'فك الضغط فشل (tar)' }; }
-  let entries = [];
-  try { entries = fs.readdirSync(tmp); } catch (e) {}
-  let src = tmp;
-  if (entries.length === 1) { const one = path.join(tmp, entries[0]); try { if (fs.statSync(one).isDirectory()) src = one; } catch (e) {} }
-  try {
-    fs.mkdirSync(dest, { recursive: true });
-    for (const n of fs.readdirSync(src)) fs.renameSync(path.join(src, n), path.join(dest, n));
-    fs.rmSync(tmp, { recursive: true, force: true });
-  } catch (e) { return { ok: false, error: 'نقل الملفات فشل: ' + e.message }; }
-  if (c.extractTo === 'sherpa' && process.platform !== 'win32') {
-    try { for (const n of fs.readdirSync(path.join(dest, 'bin'))) fs.chmodSync(path.join(dest, 'bin', n), 0o755); } catch (e) {}
-  }
-  try { fs.unlinkSync(file); } catch (e) {}
-  return { ok: true, dir: dest };
-}
-
 /* ---------- تحميل الموديلات (يستكمل) ---------- */
 const dlState = {};
 function download(id) {
@@ -342,9 +361,6 @@ function download(id) {
   if (dlState[id] && dlState[id].running) return { ok: true, already: true };
   const st = { running: true, bytes: has(part) ? fs.statSync(part).size : 0, total: c.size || 0, error: null, done: false };
   dlState[id] = st;
-  if (id === 'sherpa' && CATALOG.espeak && !has(path.join(sherpaRoot(), 'espeak-ng-data', 'phonindex'))) {
-    setTimeout(() => { try { download('espeak'); } catch (e) {} }, 500);
-  }
   const go = (u, redirects) => {
     const mod = u.startsWith('https') ? https : http;
     const req = mod.get(u, { headers: Object.assign({ 'User-Agent': 'leil-media/1' }, st.bytes ? { Range: 'bytes=' + st.bytes + '-' } : {}) }, (res) => {
@@ -361,8 +377,6 @@ function download(id) {
         try {
           if (c.size && fs.statSync(part).size < c.size) { st.error = 'الملف ناقص'; return; }
           fs.renameSync(part, target);
-          const up = unpack(id);
-          if (!up.ok) st.error = up.error;
           st.done = true;
         } catch (e) { st.error = e.message; }
       });
@@ -373,19 +387,48 @@ function download(id) {
   return { ok: true, started: true };
 }
 
+/* ---------- تسطيب الصوت المصري (خطوة اختيارية واحدة، ~٤ جيجا) ---------- */
+const EGY_DIR = path.join(__dirname, '..', 'tools', 'egy-tts');
+const EGY_VENV_PY = path.join(EGY_DIR, 'xtts', 'venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+const EGY_MODEL = path.join(EGY_DIR, 'xtts', 'model', 'model.pth');
+const egyLog = path.join(EGY_DIR, 'install-log.txt');
+let egyProc = null;
+
+function egyStatus() {
+  const venv = has(EGY_VENV_PY), model = has(EGY_MODEL);
+  return {
+    installed: venv && model, venv, model,
+    platform_ok: process.platform === 'win32',
+    size_gb: 4,
+    log: has(egyLog) ? fs.readFileSync(egyLog, 'utf8').slice(-4000) : '',
+    running: !!egyProc
+  };
+}
+function egyInstall() {
+  if (process.platform !== 'win32') return { ok: false, error: 'تسطيب الصوت المصري مكتوب لويندوز بس' };
+  if (egyProc) return { ok: true, already: true };
+  const bat = path.join(EGY_DIR, 'xtts', 'setup_leil_egy_tts.bat');
+  if (!has(bat)) return { ok: false, error: 'سكربت التسطيب مش موجود' };
+  const out = fs.openSync(egyLog, 'a');
+  egyProc = spawn('cmd.exe', ['/c', bat], { cwd: path.join(EGY_DIR, 'xtts'), detached: false, stdio: ['ignore', out, out], windowsHide: true });
+  egyProc.on('exit', () => { egyProc = null; });
+  egyProc.on('error', () => { egyProc = null; });
+  return { ok: true, started: true, note: 'التحميل ~٤ جيجا، ١٠–٢٠ دقيقة' };
+}
+
 /* ---------- المسارات ---------- */
 function status() {
   const s = {
     platform: process.platform, threads: threads(),
     engine: { sherpa: has(path.join(sherpaRoot(), 'bin', process.platform === 'win32' ? 'sherpa-onnx-offline-tts.exe' : 'sherpa-onnx-offline-tts')), ffmpeg: has(ffmpeg()), sd: has(path.join(MODELS, 'sd', process.platform === 'win32' ? 'sd.exe' : 'sd-cli')) },
-    models: {}, edge: Object.entries(edge.VOICES).map(([id, v]) => ({ id, label: v.label }))
+    models: {}, egy: egyStatus()
   };
   for (const [id, c] of Object.entries(CATALOG)) {
     let ready = false;
     if (c.dir) ready = has(path.join(MODELS, c.dir));
     else if (c.name) ready = has(path.join(MODELS, c.name));
     else ready = has(path.join(MODELS, c.extractTo || id));
-    s.models[id] = { label: c.label, kind: c.kind, size: c.size, license: c.license, ready, note: c.note || '', dl: dlState[id] ? { pct: dlState[id].total ? Math.min(100, Math.round(dlState[id].bytes / dlState[id].total * 100)) : 0, running: dlState[id].running, error: dlState[id].error } : null };
+    s.models[id] = { label: c.label, kind: c.kind, size: c.size, license: c.license, ready, note: c.note || '', dl: dlState[id] ? { pct: dlState[id].total ? Math.round(dlState[id].bytes / dlState[id].total * 100) : 0, running: dlState[id].running, error: dlState[id].error } : null };
   }
   return s;
 }
@@ -415,6 +458,8 @@ function handle(req, res, u, ctx) {
 
   if (p === '/api/media/status') { json(res, 200, status(), cors); return true; }
   if (p === '/api/media/file') { serveFile(req, res, q.get('name'), cors); return true; }
+  if (p === '/api/media/egy' && req.method === 'GET') { json(res, 200, egyStatus(), cors); return true; }
+  if (p === '/api/media/egy' && req.method === 'POST') { json(res, 200, egyInstall(), cors); return true; }
   if (p === '/api/media/dl' && req.method === 'POST') {
     readBody(req, 1 << 20).then((b) => json(res, 200, b && b.id ? download(b.id) : { ok: false, error: 'حدد id' }, cors));
     return true;

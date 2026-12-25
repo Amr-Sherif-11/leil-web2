@@ -13,12 +13,13 @@ const https = require('https');
 const { spawnSync } = require('child_process');
 
 const ROOT = __dirname;
-const BIN = path.join(ROOT, 'bin', process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux');
+const WIN = process.platform === 'win32' || process.argv.includes('--win'); // --win للاختبار من غير جهاز ويندوز
+const PLAT = WIN ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux';
+const BIN = path.join(ROOT, 'bin', PLAT);
 const MODELS = process.env.LEIL_MEDIA_MODELS || path.join(ROOT, 'models');
 const TMP = path.join(ROOT, '.dl');
 for (const d of [BIN, MODELS, TMP]) fs.mkdirSync(d, { recursive: true });
 
-const WIN = process.platform === 'win32';
 const SHERPA_URL = WIN
   ? 'https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-win-x64-shared-MD-Release.tar.bz2'
   : process.platform === 'darwin'
@@ -34,7 +35,6 @@ const SD_URL = WIN
   : null; // لينكس/ماك: اتبع تعليمات المشروع (محتاج بناء أو نسخة تطابق glibc عندك)
 
 const ESPEAK_URL = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/espeak-ng-data.tar.bz2';
-
 const MODELS_LIST = [
   { id: 'tts_kareem', url: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-ar_JO-kareem-medium-int8.tar.bz2', dir: 'vits-piper-ar_JO-kareem-medium-int8' },
   { id: 'tts_nabra', url: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/nabra-82m-arabic-int8.tar.bz2', dir: 'nabra-82m-arabic-int8' },
@@ -66,8 +66,45 @@ function get(url, dest, redirects) {
   });
 }
 
+
+/* فكّ zip في Node نفسه (من غير أي أداة خارجية) — يشتغل على كل الأنظمة */
+function unzip(file, dest) {
+  const zlib = require('zlib');
+  const buf = fs.readFileSync(file);
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= 0 && i > buf.length - 70000; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('ملف zip غير سليم');
+  const count = buf.readUInt16LE(eocd + 10);
+  let off = buf.readUInt32LE(eocd + 16);
+  let n = 0;
+  for (let k = 0; k < count; k++) {
+    if (buf.readUInt32LE(off) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(off + 10);
+    const csize = buf.readUInt32LE(off + 20);
+    const nameLen = buf.readUInt16LE(off + 28);
+    const extraLen = buf.readUInt16LE(off + 30);
+    const cmtLen = buf.readUInt16LE(off + 32);
+    const lho = buf.readUInt32LE(off + 42);
+    const name = buf.toString('utf8', off + 46, off + 46 + nameLen);
+    off += 46 + nameLen + extraLen + cmtLen;
+    if (/\/$/.test(name)) { fs.mkdirSync(path.join(dest, name), { recursive: true }); continue; }
+    const lnameLen = buf.readUInt16LE(lho + 26), lextraLen = buf.readUInt16LE(lho + 28);
+    const start = lho + 30 + lnameLen + lextraLen;
+    const data = buf.subarray(start, start + csize);
+    const out = method === 0 ? data : zlib.inflateRawSync(data);
+    const target = path.join(dest, name);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, out);
+    n++;
+  }
+  return n;
+}
+
 function untar(archive, dest) {
   fs.mkdirSync(dest, { recursive: true });
+  if (/\.zip$/i.test(archive)) { unzip(archive, dest); return; }
   const r = spawnSync('tar', ['-xf', archive, '-C', dest], { stdio: 'pipe' });
   if (r.status !== 0) {
     const msg = String(r.stderr || '').slice(0, 300);
@@ -92,6 +129,7 @@ function walk(dir, out) {
   return out;
 }
 function copyInto(srcDirs, dest, exts) {
+  fs.mkdirSync(dest, { recursive: true });
   let n = 0;
   for (const d of srcDirs) {
     if (!fs.existsSync(d)) continue;
@@ -106,26 +144,37 @@ function copyInto(srcDirs, dest, exts) {
   return n;
 }
 
+async function egyStep() {
+  const bat = path.join(__dirname, '..', 'tools', 'egy-tts', 'xtts', 'setup_leil_egy_tts.bat');
+  if (process.platform !== 'win32') { console.log('• الصوت المصري (XTTS): ويندوز بس — اتجاهل'); return; }
+  if (!fs.existsSync(bat)) { console.log('✗ سكربت الصوت المصري مش موجود: ' + bat); return; }
+  console.log('↓ الصوت المصري (XTTS): تحميل ~٤ جيجا، ١٠–٢٠ دقيقة. سيب الشاشة مفتوحة.');
+  const r = spawnSync('cmd.exe', ['/c', bat], { cwd: path.dirname(bat), stdio: 'inherit' });
+  console.log(r.status === 0 ? '✓ الصوت المصري اتسطّب' : '✗ التسطيب وقف — شوف install-log.txt');
+}
+
 async function main() {
   const args = process.argv.slice(2);
+  if (args.includes('--egy')) { await egyStep(); return; }
   const dry = args.includes('--dry');
   const binOnly = args.includes('--bin');
   const plan = [];
   plan.push(['sherpa-onnx (صوت + تفريغ)', SHERPA_URL, path.join(MODELS, 'sherpa')]);
-  plan.push(['espeak-ng-data (نطق)', ESPEAK_URL, path.join(MODELS, 'sherpa', 'espeak-ng-data')]);
+  plan.push(['بيانات espeak-ng (نطق)', ESPEAK_URL, path.join(MODELS, 'espeak-ng-data')]);
   plan.push(['ffmpeg + ffprobe', FFMPEG_URL, path.join(TMP, 'ff')]);
   if (SD_URL) plan.push(['stable-diffusion.cpp (صور)', SD_URL, path.join(TMP, 'sd')]);
   if (!binOnly) for (const m of MODELS_LIST) plan.push(['موديل ' + m.id, m.url, path.join(MODELS, m.dir)]);
 
   for (const [label, url, dest] of plan) {
     if (dry) { console.log('• ' + label + '  →  ' + dest + '\n    ' + url); continue; }
-    const skip = (label.startsWith('موديل') || label.startsWith('espeak')) && fs.existsSync(dest) && fs.readdirSync(dest).length > 0;
+    const skip = (label.startsWith('موديل') || label.startsWith('بيانات espeak')) && fs.existsSync(dest) && fs.readdirSync(dest).length > 0;
     if (skip) { console.log('✓ ' + label + ' موجود'); continue; }
     process.stdout.write('↓ ' + label + ' …\n');
     const file = path.join(TMP, path.basename(new URL(url).pathname));
     try {
       const r = await get(url, file);
-      console.log('  نزل ' + (r.bytes / 1048576).toFixed(1) + ' ميجا');
+      if (r.total && r.bytes !== r.total) throw new Error('الملف ناقص: ' + r.bytes + '/' + r.total);
+      console.log('  نزل ' + (r.bytes / 1048576).toFixed(1) + ' ميجا (مطابق للحجم المعلن)');
       if (label.startsWith('ffmpeg')) {
         const ex = path.join(TMP, 'ff');
         untar(file, ex);

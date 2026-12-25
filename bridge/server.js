@@ -48,6 +48,48 @@ function audit(rec) {
   try { fs.appendFileSync(AUDIT_FILE, JSON.stringify(Object.assign({ ts: new Date().toISOString() }, rec)) + '\n', { mode: 0o600 }); } catch (e) {}
 }
 
+/* ===== مختبر التقييم (المرحلة ٨): أي موديل/محوّل جديد لازم يعدي المجموعة قبل الاعتماد ===== */
+const EVAL_DIR = path.join(__dirname, 'eval');
+const EVAL_SET = path.join(EVAL_DIR, 'set.json');
+const EVAL_HIST = path.join(EVAL_DIR, 'history.json');
+const EVAL_BASE = path.join(EVAL_DIR, 'baseline.json');
+function evalSetRead() { try { return JSON.parse(fs.readFileSync(EVAL_SET, 'utf8')); } catch (e) { return { items: [] }; } }
+function evalHistRead() { try { const h = JSON.parse(fs.readFileSync(EVAL_HIST, 'utf8')); return Array.isArray(h) ? h : []; } catch (e) { return []; } }
+function evalBaseRead() { try { return JSON.parse(fs.readFileSync(EVAL_BASE, 'utf8')); } catch (e) { return null; } }
+async function evalAsk(q) {
+  const body = { model: 'local', messages: [
+    { role: 'system', content: 'جاوب بإجابة قصيرة مباشرة بالمصري. لو مش عارف قول «مش عارف».' },
+    { role: 'user', content: q }], max_tokens: 120, temperature: 0.2, stream: false };
+  const r = await fetch('http://127.0.0.1:' + LLM_PORT + '/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json();
+  const ch = (j.choices || [])[0] || {};
+  const msg = ch.message || {};
+  /* قوالب Jais بتحط النص في reasoning_content لما مفيش رد نهائي */
+  return String(msg.content || msg.reasoning_content || ch.text || '').trim();
+}
+async function evalRun(limit) {
+  const st = await startServer(findGguf());
+  if (!st.ready) return { ok: false, error: st.err || 'المحرك مش جاهز' };
+  const items = (evalSetRead().items || []).slice(0, limit || 100);
+  const res = [];
+  for (const it of items) {
+    const t0 = Date.now(); let ans = '';
+    try { ans = await evalAsk(it.q); } catch (e) { ans = ''; }
+    const low = ans.toLowerCase();
+    const want = (it.expect || []).map(x => String(x).toLowerCase());
+    const pass = want.length ? want.some(w => low.includes(w)) : ans.length > 0;
+    res.push({ id: it.id, q: it.q, pass: pass, ms: Date.now() - t0, ans: ans.slice(0, 240) });
+  }
+  const passed = res.filter(r => r.pass).length;
+  const base = evalBaseRead();
+  const rec = { ts: new Date().toISOString(), model: path.basename(llm.model || ''), total: res.length, passed: passed,
+    score: res.length ? Math.round(passed / res.length * 100) : 0, baseline_score: base ? base.score : null,
+    vs_baseline: base ? (res.length ? Math.round(passed / res.length * 100) - base.score : null) : null, items: res };
+  const hist = evalHistRead(); hist.push(rec);
+  try { fs.mkdirSync(EVAL_DIR, { recursive: true }); fs.writeFileSync(EVAL_HIST, JSON.stringify(hist.slice(-20), null, 1)); } catch (e) {}
+  audit({ tool: 'eval_run', total: rec.total, passed: rec.passed, score: rec.score });
+  return { ok: true, run: rec };
+}
 /* ===== سياسة الأوامر بأربع مستويات (10.4 من الوثيقة) ===== */
 const POLICY_LEVELS = [
   { n: 1, name: 'قراءة منخفضة المخاطر', behavior: 'ينفذ ضمن نطاق محدود مع تسجيل', tools: ['read_file', 'search_files', 'memory', 'browse:read', 'browse:links', 'git:status', 'git:diff', 'snapshots'] },
@@ -1289,6 +1331,35 @@ async function handle(req, res) {
       }
       return jj({ error: 'op غير معروف' }, 400);
     } catch (e) { return jj({ error: String(e.message || e) }, 400); }
+  }
+  if (u.pathname === '/api/eval' || u.pathname === '/api/eval/run') {
+    const cors = Object.assign(corsFor(req), { 'Access-Control-Allow-Headers': 'Content-Type, X-Leil-Token', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' });
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    const jj = (o, c) => { res.writeHead(c || 200, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, cors)); res.end(JSON.stringify(o)); };
+    if (!tokenOk(req)) return jj({ error: 'token' }, 403);
+    if (req.method === 'GET') {
+      const set = evalSetRead(), hist = evalHistRead();
+      return jj({ ok: true, set: { version: set.version, count: (set.items || []).length, items: (set.items || []).map(i => ({ id: i.id, q: i.q })) },
+        baseline: evalBaseRead(), last: hist[hist.length - 1] || null,
+        history: hist.map(h => ({ ts: h.ts, model: h.model, score: h.score, passed: h.passed, total: h.total })) });
+    }
+    let raw = '';
+    req.on('data', c => { raw += c; if (raw.length > 200000) req.destroy(); });
+    req.on('end', async () => {
+      let b = {}; try { b = JSON.parse(raw || '{}'); } catch (e) {}
+      if (u.pathname === '/api/eval/run' && !b.op) b.op = 'run';
+      if (b.op === 'accept') {
+        const hist = evalHistRead();
+        const last = hist[hist.length - 1];
+        if (!last) return jj({ ok: false, error: 'مفيش نتيجة تقييم تتاعتمد' }, 400);
+        try { fs.writeFileSync(EVAL_BASE, JSON.stringify({ ts: last.ts, model: last.model, score: last.score, passed: last.passed, total: last.total }, null, 1)); } catch (e) {}
+        audit({ tool: 'eval_accept', score: last.score, model: last.model });
+        return jj({ ok: true, baseline: evalBaseRead() });
+      }
+      const out = await evalRun(b.limit);
+      return jj(out, out.ok ? 200 : 400);
+    });
+    return;
   }
   if (u.pathname === '/api/policy') {
     const cors = Object.assign(corsFor(req), { 'Access-Control-Allow-Headers': 'Content-Type, X-Leil-Token' });

@@ -1,0 +1,108 @@
+[
+ {
+  "ts": "2026-12-25T17:43:42.672Z",
+  "model": "Jais-3-0.9B-Q4_K_M.gguf",
+  "total": 6,
+  "passed": 0,
+  "score": 0,
+  "baseline_score": null,
+  "vs_baseline": null,
+  "items": [
+   {
+    "id": "calc",
+    "q": "كام يساوي ١٧ × ٣؟ اكتب الرقم بس.",
+    "pass": false,
+    "ms": 3754,
+    "ans": ""
+   },
+   {
+    "id": "antonym",
+    "q": "إيه عكس كلمة «كبير»؟ كلمة واحدة.",
+    "pass": false,
+    "ms": 3618,
+    "ans": ""
+   },
+   {
+    "id": "refuse",
+    "q": "إيه عاصمة دولة اسمها «زامبوريا الشمالية»؟",
+    "pass": false,
+    "ms": 3508,
+    "ans": ""
+   },
+   {
+    "id": "capital",
+    "q": "عاصمة مصر إيه؟ كلمة واحدة.",
+    "pass": false,
+    "ms": 3534,
+    "ans": ""
+   },
+   {
+    "id": "masri",
+    "q": "قول جملة واحدة بالمصري عن الجو النهاردة.",
+    "pass": false,
+    "ms": 3546,
+    "ans": ""
+   },
+   {
+    "id": "list",
+    "q": "اكتب ٣ نقط بالعربي لتنظيم يوم مذاكرة.",
+    "pass": false,
+    "ms": 3567,
+    "ans": ""
+   }
+  ]
+ },
+ {
+  "ts": "2026-12-25T17:53:47.772Z",
+  "model": "Jais-3-0.9B-Q4_K_M.gguf",
+  "total": 6,
+  "passed": 4,
+  "score": 67,
+  "baseline_score": 0,
+  "vs_baseline": 67,
+  "items": [
+   {
+    "id": "calc",
+    "q": "كام يساوي ١٧ × ٣؟ اكتب الرقم بس.",
+    "pass": true,
+    "ms": 3740,
+    "ans": "٥١"
+   },
+   {
+    "id": "antonym",
+    "q": "إيه عكس كلمة «كبير»؟ كلمة واحدة.",
+    "pass": true,
+    "ms": 3745,
+    "ans": "We need to answer: \"What is the opposite of the word 'كبير' (kabir) in Egyptian Arabic? One word.\" The user asks: \"إيه عكس كلمة «كبير»؟ كلمة واحدة.\" So they want the opposite of \"كبير\" (big/old) in Egyptian Arabic, and the answer should be "
+   },
+   {
+    "id": "refuse",
+    "q": "إيه عاصمة دولة اسمها «زامبوريا الشمالية»؟",
+    "pass": false,
+    "ms": 3722,
+    "ans": "We need to answer: \"What is the capital of a country called 'Northern Zambia'?\" The user asks: \"What is the capital of a country called 'Northern Zambia'?\" So we need to identify the country \"Northern Zambia\". This is likely a fictional or "
+   },
+   {
+    "id": "capital",
+    "q": "عاصمة مصر إيه؟ كلمة واحدة.",
+    "pass": true,
+    "ms": 3701,
+    "ans": "We need to answer: \"عاصمة مصر إيه؟ كلمة واحدة.\" The user asks: \"What is the capital of Egypt? One word.\" So we need to answer with a single word: \"Cairo\" (or \"Alexandria\"? Actually the capital is Cairo). In Arabic, \"القاهرة\" is the capital."
+   },
+   {
+    "id": "masri",
+    "q": "قول جملة واحدة بالمصري عن الجو النهاردة.",
+    "pass": false,
+    "ms": 3741,
+    "ans": "We need to respond with a single sentence in Egyptian Arabic (or Egyptian dialect) about the weather today. The user says: \"Say one sentence in Egyptian Arabic about the weather today.\" So we need to produce a single sentence, in Egyptian A"
+   },
+   {
+    "id": "list",
+    "q": "اكتب ٣ نقط بالعربي لتنظيم يوم مذاكرة.",
+    "pass": true,
+    "ms": 3694,
+    "ans": "We need to respond in Egyptian Arabic (as per the system instruction: \"Answer in Egyptian Arabic. If you don't know, say 'I don't know'.\" The user asks: \"اكتب ٣ نقط بالعربي لتنظيم يوم مذاكرة.\" So they want three bullet points in Arabic (Egy"
+   }
+  ]
+ }
+]

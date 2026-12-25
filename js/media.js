@@ -94,7 +94,18 @@
           : m.dl && m.dl.running ? `<span class="media-sub">${m.dl.pct}%</span>`
           : `<button class="media-btn sm" data-mdl="${esc(id)}">نزّل</button>`}
       </div>`).join('');
-    return `<div class="media-models">${rows}</div>
+    const eg = s.egy || {};
+    const egyBlock = `
+      <div class="media-model" style="margin-top:10px">
+        <div><b>الصوت المصري المحلي (XTTS)</b>
+          <div class="media-sub">تحميل ~٤ جيجا · ١٠–٢٠ دقيقة · مرة واحدة · بعدها مفيش نت خالص</div></div>
+        ${eg.installed ? '<span class="media-ok">جاهز</span>'
+          : !eg.platform_ok ? '<span class="media-sub">ويندوز بس</span>'
+          : eg.running ? '<span class="media-sub">بيسطّب…</span>'
+          : '<button class="media-btn sm" id="m-egy">سطّب الصوت المصري</button>'}
+      </div>
+      ${eg.log ? `<pre class="media-log">${esc(eg.log.slice(-800))}</pre>` : ''}`;
+    return `<div class="media-models">${rows}</div>${egyBlock}
       <div class="media-sub">المحرك: sherpa ${s.engine && s.engine.sherpa ? '✅' : '❌'} · ffmpeg ${s.engine && s.engine.ffmpeg ? '✅' : '❌'} · صور ${s.engine && s.engine.sd ? '✅' : '❌'}</div>`;
   }
 
@@ -129,6 +140,12 @@
       try { await api('/api/media/dl', { id }); } catch (e) { alert(e.message); }
       setTimeout(refresh, 800);
     });
+    const egyBtn = document.getElementById('m-egy');
+    if (egyBtn) egyBtn.onclick = async () => {
+      if (!confirm('تحميل ~٤ جيجا مرة واحدة، وبعدها الصوت المصري بيشتغل من غير نت. نبدأ؟')) return;
+      try { const r = await api('/api/media/egy', {}); if (!r.ok) throw new Error(r.error || 'فشل'); } catch (e) { alert(e.message); }
+      setTimeout(refresh, 1500);
+    };
     const ttsGo = document.getElementById('m-tts-go');
     if (ttsGo) ttsGo.onclick = async () => {
       const text = document.getElementById('m-tts-text').value.trim();
