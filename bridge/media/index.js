@@ -26,6 +26,7 @@ for (const d of [BIN, MODELS, OUT]) { try { fs.mkdirSync(d, { recursive: true })
 
 const exe = (n) => path.join(BIN, process.platform === 'win32' ? n + '.exe' : n);
 const has = (p) => { try { return fs.existsSync(p); } catch (e) { return false; } };
+const libEnv = () => (process.platform === 'linux' ? { LD_LIBRARY_PATH: path.join(sherpaRoot(), 'lib') + (process.env.LD_LIBRARY_PATH ? ':' + process.env.LD_LIBRARY_PATH : '') } : {});
 const threads = () => Math.max(1, Math.min(6, (os.cpus() || [1]).length - 1));
 
 /* ---------- كتالوج الموديلات (كلها مجانية، والترخيص مكتوب) ---------- */
@@ -85,7 +86,8 @@ function run(cmd, args, opts) {
     const t0 = Date.now();
     let out = '', err = '';
     let p;
-    try { p = spawn(cmd, args, { windowsHide: true, cwd: opts.cwd || OUT }); }
+    const env = opts.env ? Object.assign({}, process.env, opts.env) : process.env;
+    try { p = spawn(cmd, args, { windowsHide: true, cwd: opts.cwd || OUT, env }); }
     catch (e) { return resolve({ ok: false, code: -1, err: e.message, ms: 0 }); }
     const timer = setTimeout(() => { try { p.kill('SIGKILL'); } catch (e) {} }, opts.timeout || 180000);
     p.stdout.on('data', (d) => { out += d; if (out.length > 1 << 20) out = out.slice(-(1 << 19)); });
@@ -128,10 +130,10 @@ function findTtsFiles(dir) {
   if (!onnx) return null;
   const tok = names.find((n) => n === 'tokens.txt');
   const voices = names.find((n) => n === 'voices.bin');
-  /* espeak-ng-data لازم يكون فيه phonindex — أرشيف بعض الموديلات بيجي ناقص، فبنرجع للي جوه sherpa */
   let espeak = null;
-  const cand = [path.join(dir, 'espeak-ng-data'), path.join(sherpaRoot(), 'espeak-ng-data')];
-  for (const c of cand) { if (has(path.join(c, 'phonindex'))) { espeak = c; break; } }
+  for (const c of [path.join(dir, 'espeak-ng-data'), path.join(sherpaRoot(), 'espeak-ng-data')]) {
+    if (has(path.join(c, 'phonindex'))) { espeak = c; break; }
+  }
   return { onnx: path.join(dir, onnx), tokens: tok ? path.join(dir, tok) : null, voices: voices ? path.join(dir, voices) : null, espeak };
 }
 
@@ -153,7 +155,7 @@ async function localTts(text, opts) {
     if (opts.speed) args.push('--vits-length-scale=' + (1 / Number(opts.speed)).toFixed(2));
   }
   args.push(String(text));
-  const r = await run(bin, args, { timeout: 120000 });
+  const r = await run(bin, args, { timeout: 120000, env: libEnv() });
   if (!r.ok || !has(outFile)) return { ok: false, error: 'فشل التوليد المحلي: ' + (r.err || '').split('\n').slice(-2).join(' ').slice(0, 300) };
   return { ok: true, file: outFile, ms: r.ms, engine: 'local:' + id };
 }
@@ -194,7 +196,7 @@ async function asr(inputPath, opts) {
     '--whisper-encoder=' + path.join(dir, enc), '--whisper-decoder=' + path.join(dir, dec),
     '--tokens=' + path.join(dir, tok), '--whisper-language=' + (opts.lang || 'ar'),
     '--model-type=whisper', '--num-threads=' + threads(), inputPath
-  ], { timeout: 300000 });
+  ], { timeout: 300000, env: libEnv() });
   if (!r.ok) return { ok: false, error: 'فشل التفريغ: ' + (r.err || '').split('\n').slice(-2).join(' ').slice(0, 300) };
   let text = '', lang = '';
   try { const j = JSON.parse(r.out.trim().split('\n').pop()); text = j.text || ''; lang = j.lang || ''; }
@@ -303,33 +305,25 @@ async function video(op) {
 function unpack(id) {
   const c = CATALOG[id];
   if (!c || !c.archive) return { ok: true, skipped: true };
-  const url = c.archive;
-  const name = path.basename(new URL(url).pathname);
+  const name = path.basename(new URL(c.archive).pathname);
   const file = path.join(MODELS, name);
   if (!has(file)) return { ok: false, error: 'الأرشيف مش موجود' };
   const dest = c.extractTo ? path.join(MODELS, c.extractTo) : (c.dir ? path.join(MODELS, c.dir) : path.join(MODELS, id));
   const tmp = dest + '.tmp-' + crypto.randomBytes(3).toString('hex');
   try { fs.mkdirSync(tmp, { recursive: true }); } catch (e) { return { ok: false, error: e.message }; }
   const r = require('child_process').spawnSync('tar', ['-xjf', file, '-C', tmp], { stdio: 'ignore' });
-  if (r.status !== 0) {
-    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {}
-    return { ok: false, error: 'فك الضغط فشل (tar)' };
-  }
+  if (r.status !== 0) { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) {} return { ok: false, error: 'فك الضغط فشل (tar)' }; }
   let entries = [];
   try { entries = fs.readdirSync(tmp); } catch (e) {}
   let src = tmp;
-  if (entries.length === 1) {
-    const one = path.join(tmp, entries[0]);
-    try { if (fs.statSync(one).isDirectory()) src = one; } catch (e) {}
-  }
+  if (entries.length === 1) { const one = path.join(tmp, entries[0]); try { if (fs.statSync(one).isDirectory()) src = one; } catch (e) {} }
   try {
     fs.mkdirSync(dest, { recursive: true });
     for (const n of fs.readdirSync(src)) fs.renameSync(path.join(src, n), path.join(dest, n));
     fs.rmSync(tmp, { recursive: true, force: true });
   } catch (e) { return { ok: false, error: 'نقل الملفات فشل: ' + e.message }; }
   if (c.extractTo === 'sherpa' && process.platform !== 'win32') {
-    const b = path.join(dest, 'bin');
-    try { for (const n of fs.readdirSync(b)) fs.chmodSync(path.join(b, n), 0o755); } catch (e) {}
+    try { for (const n of fs.readdirSync(path.join(dest, 'bin'))) fs.chmodSync(path.join(dest, 'bin', n), 0o755); } catch (e) {}
   }
   try { fs.unlinkSync(file); } catch (e) {}
   return { ok: true, dir: dest };
@@ -344,7 +338,7 @@ function download(id) {
   const name = c.name || path.basename(new URL(url).pathname);
   const target = path.join(MODELS, name);
   const part = target + '.part';
-  if (has(target)) { const up = unpack(id); return { ok: !!up.ok, done: !!up.ok, file: target, error: up.error }; }
+  if (has(target) && fs.statSync(target).size >= (c.size || 0)) return { ok: true, done: true, file: target };
   if (dlState[id] && dlState[id].running) return { ok: true, already: true };
   const st = { running: true, bytes: has(part) ? fs.statSync(part).size : 0, total: c.size || 0, error: null, done: false };
   dlState[id] = st;
@@ -369,7 +363,7 @@ function download(id) {
           fs.renameSync(part, target);
           const up = unpack(id);
           if (!up.ok) st.error = up.error;
-          st.done = !!up.ok;
+          st.done = true;
         } catch (e) { st.error = e.message; }
       });
     });

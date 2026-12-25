@@ -10,6 +10,23 @@ const os = require('os');
 
 const crypto = require('crypto');
 const media = require('./media');
+
+/* أول تشغيل: نجهّز بيناريز وموديلات الميديا في الخلفية مرة واحدة (من غير ما نعلّق التطبيق) */
+function mediaAutoSetup() {
+  try {
+    const base = path.join(__dirname, 'media');
+    const plat = process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux';
+    const bin = path.join(base, 'bin', plat, process.platform === 'win32' ? 'sherpa-onnx-offline-tts.exe' : 'sherpa-onnx-offline-tts');
+    const marker = path.join(base, '.setup-done');
+    if (fs.existsSync(bin) || fs.existsSync(marker) || !fs.existsSync(path.join(base, 'setup.js'))) return;
+    const log = fs.openSync(path.join(base, 'setup.log'), 'a');
+    const p = spawn(process.execPath, [path.join(base, 'setup.js')], { detached: true, stdio: ['ignore', log, log], cwd: base });
+    p.on('exit', (code) => { try { fs.writeFileSync(marker, new Date().toISOString() + ' exit=' + code); } catch (e) {} });
+    p.unref();
+    console.log('ليل: بنجهّز الميديا في الخلفية (مرة واحدة) — التفاصيل في bridge/media/setup.log');
+  } catch (e) {}
+}
+mediaAutoSetup();
 const PORT = process.env.PORT || 8787;
 const TOKEN = process.env.LEIL_TOKEN || crypto.randomBytes(16).toString('hex');
 const ALLOW_ORIGINS = new Set(['http://127.0.0.1:' + (process.env.PORT || 8787), 'http://localhost:' + (process.env.PORT || 8787)]);
