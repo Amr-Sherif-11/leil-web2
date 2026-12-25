@@ -1642,6 +1642,35 @@
       '</div>';
   }
 
+  /* لوحة الأمان: خزنة المفاتيح + آخر سجل تدقيق + سياسة الأدوات */
+  let SECP = { audit: [], vaultIds: [], loaded: false };
+  async function secLoad() {
+    try {
+      const a = await (await fetch(bridgeBase() + '/api/audit?tail=8')).json();
+      SECP.audit = a.tail || [];
+    } catch (e) { SECP.audit = []; }
+    try {
+      const v = await (await fetch(bridgeBase() + '/api/secrets')).json();
+      SECP.vaultIds = v.ids || [];
+    } catch (e) { SECP.vaultIds = []; }
+    SECP.loaded = true;
+  }
+  function securityHTML() {
+    if (!NATIVE.available) return '';
+    if (!SECP.loaded) { secLoad().then(function () { if (view === 'settings' || view === 'more') render(); }); }
+    const rows = (SECP.audit || []).slice(-6).reverse().map(function (r) {
+      const t = String(r.ts || '').replace('T', ' ').slice(11, 16);
+      const what = r.tool === 'run_code' ? 'تشغيل كود' : r.tool === 'write_file' ? 'كتابة ملف' : r.tool === 'git' ? 'git' : r.tool === 'run_tests' ? 'اختبارات' : r.tool === 'secret' ? 'خزنة' : (r.tool || '؟');
+      return '<div class="small">' + esc(t) + ' · ' + esc(what) + (r.path ? ' · ' + esc(r.path) : '') + (r.id ? ' · ' + esc(r.id) : '') + '</div>';
+    }).join('') || '<div class="small">مفيش عمليات مسجلة لسه.</div>';
+    return '<div class="card"><h3>الأمان<span class="st">مباشر</span></h3>' +
+      '<p class="small"><b>خزنة المفاتيح:</b> ' + (SECP.vaultIds.length ? SECP.vaultIds.map(esc).join('، ') + ' (مشفّرة على القرص)' : 'فاضية — مفاتيح المزوّدين بتتحفظ مشفّرة هنا') + '</p>' +
+      '<p class="small"><b>تنفيذ الكود:</b> معزول (bwrap على لينكس، sandbox-exec على ماك، بلا عزل على ويندوز) + مهلة ١٠ ثواني.</p>' +
+      '<p class="small"><b>التصفح:</b> أي عنوان — بس اللي جاي من محتوى صفحة لازم تأكيدك.</p>' +
+      '<div style="margin-top:6px"><b class="small">آخر العمليات</b>' + rows + '</div>' +
+      '<div class="row-inline" style="margin-top:8px"><button class="mini" data-act="sec-refresh">حدّث</button></div></div>';
+  }
+
   function nativeHTML() {
     const hosted = !/^(127\.0\.0\.1|localhost)$/.test(location.hostname);
     const SYS = NATIVE.sys || null;
@@ -1961,7 +1990,7 @@
         '<button class="mini" data-act="prov-toggle" data-id="' + id + '">' + (c.enabled === false ? 'تشغيل' : 'إيقاف') + '</button></div>' +
         (id === 'openrouter' && orFree ? '<div class="chips" style="margin-top:8px">' + orFree.slice(0, 40).map(m => '<button class="chip' + (c.model === m ? ' on' : '') + '" data-act="or-pick" data-v="' + esc(m) + '">' + esc(m.replace('/:free', '') ) + '</button>').join('') + '</div>' : '') + '</div>';
     }).join('');
-    return sovereignHTML() + nativeHTML() + customHTML() + wllamaHTML() + modelsHTML() + genHTML() + '<div class="card"><h3>المزوّدون<span class="st">اختياري</span></h3>' +
+    return sovereignHTML() + securityHTML() + nativeHTML() + customHTML() + wllamaHTML() + modelsHTML() + genHTML() + '<div class="card"><h3>المزوّدون<span class="st">اختياري</span></h3>' +
       '<p class="small">كل المزوّدين دول اختياريين. ليل شغال من غيرهم في الوضع السيادي — موديل على جهازك، مفيش مفتاح ولا شركة. أي مفتاح بتضيفه هنا معناه إن كلامك ممكن يطلع لشركة بره.</p>' +
       '<p class="small">لو فعّلتهم: ليل بيجرّب من فوق لتحت، وأول مزوّد يرد هو اللي اسمه بيظهر تحت الرسالة. لو خلص الحد، بينتقل لوحده للي بعده.</p>' +
       '<div class="row-inline" style="margin-top:8px"><button class="mini gold" data-act="prov-test-all">جرب المزوّدين</button><button class="mini" data-act="wiz-open">خطوات اختيارية</button></div>' +
@@ -2928,6 +2957,7 @@
           if (j.ok) probeNative();
         }).catch(function (e) { if (out) out.textContent = '✗ ' + String(e.message || e).slice(0, 60); });
     }
+    else if (act === 'sec-refresh') { SECP.loaded = false; secLoad().then(function () { render(); toast('اتحدّث'); }); }
     else if (act === 'native-refresh') { toast('بنفحص الجسر…'); probeNative().then(function (n) { toast(n.ready ? 'المحرك شغال: ' + (n.model || '') : (n.err || 'مش شغال')); }); }
     else if (act === 'native-start') {
       toast('بنشغّل llama.cpp…');

@@ -149,7 +149,20 @@ window.LeilAgent = (function () {
       browse: async function (a) {
         if (!a.url) return { ok: false, out: 'لازم url=https://…' };
         const action = a.action || 'read';
-        const j = await J(base + '/api/browse?url=' + encodeURIComponent(a.url) + '&action=' + encodeURIComponent(action) + '&arg=' + encodeURIComponent(a.arg || ''));
+        let confirmed = 0;
+        const priv = /^(?:https?:\/\/)?(?:localhost|127\.|10\.|192\.168\.|172\.(?:1[6-9]|2[0-9]|3[01])\.)/i.test(a.url) || /\.local(?:[\/:]|$)/i.test(a.url);
+        if (priv) {
+          const host = (a.url.match(/^https?:\/\/([^\/:]+)/i) || [])[1] || '';
+          const asked = host && String(cfg.text || '').indexOf(host) >= 0;
+          if (asked) confirmed = 1;
+          else {
+            let ok = false;
+            try { ok = cfg.confirm ? await cfg.confirm({ code: a.url, lang: 'url' }) : false; } catch (e) { ok = false; }
+            if (!ok) return { ok: false, out: 'المستخدم رفض/مش مؤكد فتح العنوان المحلي ده' };
+            confirmed = 1;
+          }
+        }
+        const j = await J(base + '/api/browse?url=' + encodeURIComponent(a.url) + '&action=' + encodeURIComponent(action) + '&arg=' + encodeURIComponent(a.arg || '') + '&src=tool&confirmed=' + confirmed);
         if (j.error) return { ok: false, out: j.error };
         if (action === 'links') return { ok: true, out: (j.links || []).slice(0, 15).map(function (l) { return '- ' + l.t + ' → ' + l.h; }).join('\n') || 'مفيش لينكات' };
         if (action === 'click') return { ok: j.result !== 'not found', out: String(j.result) + (j.verified ? ' | اتغير الرابط: ' + (j.verified.urlChanged ? 'أيوه' : 'لأ') : '') };

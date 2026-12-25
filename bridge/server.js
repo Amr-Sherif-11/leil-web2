@@ -117,17 +117,28 @@ async function page(fresh, useFirst) {
 }
 
 /* سياسة أقل صلاحية للمتصفح: https/http بس، وممنوع العناوين الداخلية */
-function browseAllowed(url) {
+function isPrivateHost(h) {
+  return h === 'localhost' || h === '::1' || /\.local$/.test(h) ||
+    /^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(h) || /^172\.(1[6-9]|2[0-9]|3[01])\./.test(h);
+}
+function browseAllowed(url, opts) {
+  opts = opts || {};
   let u2;
   try { u2 = new URL(String(url)); } catch (e) { return { ok: false, err: 'رابط غير صالح' }; }
+  if (u2.protocol === 'file:') {
+    /* نفس القاعدة: من طلب المالك/الواجهة مسموح، ومن محتوى أو أداة لازم تأكيد */
+    if (opts.src === 'tool' && !opts.confirmed) return { ok: false, err: 'ملف محلي جاي من محتوى مش من طلبك — محتاج تأكيد المالك', needsConfirm: true };
+    return { ok: true };
+  }
   if (!/^https?:$/.test(u2.protocol)) return { ok: false, err: 'البروتوكول لازم http أو https' };
-  if (process.env.LEIL_BROWSE_PRIVATE === '1') return { ok: true };
   const h = u2.hostname.toLowerCase();
-  if (h === 'localhost' || h === '::1' || /\.local$/.test(h) || /^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(h) || /^172\.(1[6-9]|2[0-9]|3[01])\./.test(h)) return { ok: false, err: 'العناوين الداخلية ممنوعة في التصفح' };
+  if (isPrivateHost(h) && opts.src === 'tool' && !opts.confirmed) {
+    return { ok: false, err: 'عنوان محلي جاي من محتوى مش من طلبك — محتاج تأكيد المالك', needsConfirm: true };
+  }
   return { ok: true };
 }
-async function browse(url, action, arg, useFirst) {
-  if (url) { const chk = browseAllowed(url); if (!chk.ok) return { error: chk.err }; }
+async function browse(url, action, arg, useFirst, opts) {
+  if (url) { const chk = browseAllowed(url, { src: (opts && opts.src) || 'ui', confirmed: !!(opts && opts.confirmed) }); if (!chk.ok) return { error: chk.err, needsConfirm: !!chk.needsConfirm }; }
   const { c, sessionId } = await page(!!url, useFirst);
   await c.send('Page.enable', {}, sessionId);
   if (url) {
@@ -1243,7 +1254,7 @@ async function handle(req, res) {
     try {
       if (!tokenOk(req)) { res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' }); return res.end(JSON.stringify({ error: 'token' })); }
       const url = u.searchParams.get('url'); const action = u.searchParams.get('action') || 'read'; const arg = u.searchParams.get('arg') || '';
-      const out = await browse(url, action, arg, u.searchParams.get('target') === 'first');
+      const out = await browse(url, action, arg, u.searchParams.get('target') === 'first', { src: u.searchParams.get('src') || 'ui', confirmed: u.searchParams.get('confirmed') === '1' });
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
       res.end(JSON.stringify(out));
     } catch (e) {
