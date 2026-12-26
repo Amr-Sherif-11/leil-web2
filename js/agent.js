@@ -233,6 +233,55 @@ window.LeilAgent = (function () {
       return { text: String((r && r.content) || ''), raw: r };
     }
 
+    /* ٠) مهمة ملف واضحة: نكتب الملف ونقراه إحنا — مضمونة على الموديلات الصغيرة */
+    const fileM = String(text).match(/(?:ملف|فايل|file)\s*(?:اسمه|باسم|اسم)?\s*([\w\-\/\\\.\u0621-\u064A]+\.(?:txt|md|json|js|py|html|css))/i);
+    if (fileM && /(اعمل|اكتب|أنشئ|انشئ|حط|خزّن|خزن|سجّل|سجل)/.test(text) && !/```/.test(text)) {
+      const fpath = fileM[1];
+      const tools0 = [];
+      events({ t: 'plan', steps: ['اكتب الملف ' + fpath, 'اقراه وعدّ الكلمات'] });
+      events({ t: 'step', i: 0, state: 'run' });
+      events({ t: 'phase', name: 'tool' });
+      let content = '';
+      try {
+        const c = await say('اكتب محتوى الملف بس — محتوى جاهز للحفظ. ممنوع أي مقدمات أو شرح أو اسم الملف أو علامات ```.', [{ role: 'user', content: text }], null, 'low', 400);
+        content = String(c.text || '').trim();
+        /* شيل أي مقدمة بتقول «مش هقدر أعمل ملف» — إحنا بنكتبه فعلاً */
+        content = content.split('\n').filter(function (ln) { return !/(مش هقدر|مش ممكن|مقدرش)\s*(أعمل|اعمل|أكتب|اكتب)\s*(ملف|فايل)/.test(ln); }).join('\n').trim();
+        /* لو أول جزء كلام عن الملف نفسه مش محتواه — نشيله لحد أول قائمة أو عنوان */
+        const firstList = content.search(/(^|\n)\s*(\*\*|\d+[.)]|[-•]|#)/);
+        if (firstList > 0) content = content.slice(firstList).trim();
+      } catch (e) { content = ''; }
+      if (content) {
+        const w = await T.write_file({ path: fpath, content: content });
+        tools0.push({ name: 'write_file', args: { path: fpath }, ok: !!w.ok, out: String(w.out || '').slice(0, 200) });
+        events({ t: 'tool', name: 'write_file', args: { path: fpath }, state: w.ok ? 'ok' : 'err', out: String(w.out || '').slice(0, 160) });
+        /* الكتابة فشلت؟ نقول فشلت وليه، ونقف — مفيش «اتعمل» ولا خطوة قراءة بعدها */
+        if (!w.ok) {
+          events({ t: 'step', i: 0, state: 'err' });
+          const why = String(w.out || 'سبب غير معروف').slice(0, 300);
+          const failMsg = '**معملتش الملف `' + fpath + '`.** الكتابة فشلت: ' + why + '\n\nمفيش أي خطوة تانية اتنفذت (القراءة والعدّ متوقّفين لحد ما المسار يبقى صح).';
+          events({ t: 'final', text: failMsg });
+          return { final: failMsg, think: { plan: ['اكتب الملف ' + fpath], steps: ['err'], tools: tools0, draft: '', critique: '', fixed: false, complex: true, effort: effort, ms: Date.now() - t0 } };
+        }
+        events({ t: 'step', i: 0, state: 'done' });
+        let extra = '';
+        if (/(اقرا|اقرأ|قراءة|كام كلمة|عدد الكلمات)/.test(text)) {
+          events({ t: 'step', i: 1, state: 'run' });
+          const rd = await T.read_file({ path: fpath });
+          if (rd.ok) {
+            const words = String(rd.out || '').trim().split(/\s+/).filter(Boolean).length;
+            extra = ' وقرأته: **' + words + ' كلمة**.';
+            tools0.push({ name: 'read_file', args: { path: fpath }, ok: true, out: words + ' كلمة' });
+            events({ t: 'tool', name: 'read_file', args: { path: fpath }, state: 'ok', out: words + ' كلمة' });
+          }
+          events({ t: 'step', i: 1, state: 'done' });
+        }
+        const final = 'عملت الملف `' + fpath + '` (' + content.length + ' حرف)' + extra;
+        events({ t: 'final', text: final });
+        return { final: final, think: { plan: ['اكتب الملف ' + fpath, 'اقراه وعدّ الكلمات'], steps: ['done', 'done'], tools: tools0, draft: content, critique: '', fixed: false, complex: true, effort: effort, ms: Date.now() - t0 } };
+      }
+    }
+
     /* ١) الخطة */
     let plan = [];
     if (complex) {
@@ -318,11 +367,14 @@ window.LeilAgent = (function () {
     events({ t: 'phase', name: 'review' });
     let critique = '';
     const facts = tools.filter(function (x) { return x.ok; }).map(function (x) { return '- ' + x.name + ': ' + String(x.out || '').slice(0, 400); }).join('\n');
-    try {
-      const rv = await say(REVIEW_SYS, [{ role: 'user', content:
-        'الطلب: ' + text + '\n\n' + (facts ? 'المعلومات المتاحة من الأدوات:\n' + facts + '\n\n' : '') + 'الرد:\n' + draft }], null, 'low', 220);
-      critique = String(rv.text || '').trim().slice(0, 700);
-    } catch (e) { critique = ''; }
+    /* لو الأدوات رجّعت معلومات فعلية، الرد متأسس عليها — منعملش نداء مراجعة زيادة (بيوفر ~١٥ ثانية على الأجهزة الضعيفة) */
+    if (!facts && Date.now() - t0 < 35000) {
+      try {
+        const rv = await say(REVIEW_SYS, [{ role: 'user', content:
+          'الطلب: ' + text + '\n\n' + 'الرد:\n' + draft }], null, 'low', 220);
+        critique = String(rv.text || '').trim().slice(0, 700);
+      } catch (e) { critique = ''; }
+    }
 
     /* ٣.٥) لو الرد مقطوع أو ناقص: نعيد كتابته مرة واحدة كامل على الخطة */
     const looksCut = function (t) {

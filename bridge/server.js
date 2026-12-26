@@ -278,6 +278,24 @@ function cleanLocalReply(t) {
   if (refM) x = refM[1];
   return x.trim();
 }
+async function quickAsk(messages, maxTok, temp) {
+  const body = { model: 'local', messages: messages, max_tokens: maxTok || 200, temperature: typeof temp === 'number' ? temp : 0.1,
+    top_p: 0.8, repeat_penalty: 1.05, stream: false, chat_template_kwargs: { reasoning_effort: 'low' } };
+  const r = await fetch('http://127.0.0.1:' + LLM_PORT + '/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json();
+  const ch = (j.choices || [])[0] || {}; const msg = ch.message || {};
+  return cleanLocalReply(String(msg.content || msg.reasoning_content || ch.text || ''));
+}
+/* هل الاسم اللي في السؤال حقيقي؟ سؤال ثنائي بسيط للموديل نفسه — بيقلل تأليف الأسماء */
+async function looksFake(name) {
+  if (!name || String(name).length < 3) return false;
+  try {
+    const a = await quickAsk([
+      { role: 'system', content: 'رد بكلمتين بس: «حقيقي» أو «مش حقيقي». مفيش أي كلام تاني.' },
+      { role: 'user', content: 'هل "' + name + '" حاجة حقيقية معروفة (دولة/مدينة/شركة/شخص/كتاب)؟' }], 8, 0);
+    return /مش حقيقي|غير حقيقي|مش موجود/.test(a) && !/^حقيقي/.test(a);
+  } catch (e) { return false; }
+}
 async function evalAsk(q) {
   const body = { model: 'local', messages: [
     { role: 'system', content: LOCAL_SYS_PROMPT },
@@ -1408,15 +1426,15 @@ async function handle(req, res) {
       /* المستخدم كتب فصحى؟ نرد فصحى. كتب مصري؟ نرد مصري. */
       if (lastUser && typeof lastUser.content === 'string') {
         const t = lastUser.content;
-        const msa = (t.match(/(ليس|ليست|سوف|هل |كيف |لماذا|هذا |هذه |التي|الذي|إن |أن |يمكنك|أريد|أرجو)/g) || []).length;
+        const msa = (t.match(/(ليس|ليست|سوف|هل |كيف |لماذا|هذا |هذه |التي|الذي|إن |أن |يمكنك|أريد|أرجو|ما هو|ما هي|ما معنى|ما عكس|اذكر|كم عدد|كم يساوي)/g) || []).length;
         const masri = (t.match(/(إيه|ايه|ازاي|إزاي|عايز|عاوز|مش|ده|دي|كده|يعني|بقى|خلاص|حاجة)/g) || []).length;
         if (msa >= 2 && masri === 0) lastUser.content = t + '\n\n(اكتب ردك بالعربية الفصحى البسيطة.)';
         else if (masri >= 1 && msa === 0) lastUser.content = t + '\n\n(اكتب ردك بالعامية المصرية.)';
       }
       /* طلب ترجمة/رد بالإنجليزي؟ توجيه صريح للموديل */
-      if (lastUser && /(إنجليزي|انجليزي|إنكليزي|english)/i.test(lastUser.content)) {
-        lastUser.content = lastUser.content + '\n\n(اكتب الرد بالإنجليزي بس، من غير أي عربي.)';
-      }
+      const wantEn = !!(lastUser && /(بالإنجليزي|للإنجليزي|إلى الإنجليزي|بالانجليزي|للانجليزي|بالإنكليزي|english)/i.test(lastUser.content));
+      if (wantEn) lastUser.content = lastUser.content + '\n\nANSWER IN ENGLISH ONLY.';
+      const wantMsa = !!(lastUser && /(اكتب ردك بالعربية الفصحى)/.test(lastUser.content));
       const qm = lastUser ? quickMath(lastUser.content) : null;
       if (qm && lastUser.content.trim().length < 60) {
         const ansTxt = arNum(qm.value);
@@ -1433,6 +1451,24 @@ async function handle(req, res) {
         lastUser.content = lastUser.content + '\n\n(اكتب الحل ككود ' + ci.lang + ' كامل وجاهز للتشغيل جوه بلوك ' + fenced + ' ... ``` وبس، من غير أي شرح ولا مقدمات.' +
           (ci.explain ? ' وبعد البلوك، سطرين شرح مختصرين بالعامية المصرية.' : ' ومفيش أي كلام بعد البلوك.') + ')';
       }
+      /* اسم مشكوك فيه جوه «...» + سؤال عن حقيقة؟ نتحقق الأول — لو مش حقيقي نرفض بدل ما نألف */
+      let fakeGuard = false;
+      try {
+        const q0 = lastUser ? String(lastUser.content) : '';
+        const nm = (q0.match(/«([^»]{3,40})»/) || [])[1];
+        const wordQ = /(كلمة|معنى|عكس|مرادف|جمع|مفرد|تعريف)/.test(q0);
+        if (!wordQ && nm && /(مين|إيه|ايه|ما |كام|عاصمة|رئيس|كاتب|مؤسس|مخترع|عملة|عدد سكان)/.test(q0) && !/ترجم|إنجليزي|english/i.test(q0)) {
+          fakeGuard = await looksFake(nm);
+        }
+      } catch (e) {}
+      if (fakeGuard) {
+        const ansTxt = 'مش عارف.';
+        res.writeHead(200, Object.assign({ 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive' }, cors));
+        res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: ansTxt } }] }) + '\n\n');
+        res.write('data: [DONE]\n\n');
+        audit({ tool: 'fake_guard', refused: true });
+        return res.end();
+      }
       const cm = (!ci && lastUser) ? cmdIntent(lastUser.content) : null;
       if (cm) {
         lastUser.content = lastUser.content + '\n\n(اكتب الأمر نفسه في أول سطر جوه بلوك ```' + (cm.lang || 'bash') + ' ... ``` وبعده سطر شرح بالعامية المصرية. ماتشرحش من غير ما تكتب الأمر.)';
@@ -1447,6 +1483,9 @@ async function handle(req, res) {
       }
       const maxTok = Math.max(32, Math.min(4096, body.max_tokens || 600));
       const msgsFit = fitContext(Array.isArray(body.messages) ? body.messages : [], llm.ctx || Number(process.env.LLM_CTX || 2048), maxTok + 220);
+      if (!ci && !cm) msgsFit.push({ role: 'system', content: 'ممنوع تكتب كود أو بلوك ``` في الرد إلا لو المستخدم طلب كود صراحة.' });
+      if (wantEn) msgsFit.push({ role: 'system', content: 'الرد بالإنجليزي فقط. Only English letters in the answer.' });
+      if (wantMsa) msgsFit.push({ role: 'system', content: 'الرد بالعربية الفصحى البسيطة فقط، بدون أي كلمة عامية.' });
       try { console.log('[chat] msgs=' + msgsFit.length + ' chars=' + msgsFit.reduce((a, m) => a + String(m.content || '').length, 0) + ' max=' + maxTok); } catch (e) {}
       const payload = {
         model: 'local',
@@ -1465,6 +1504,20 @@ async function handle(req, res) {
         (body.chat_template_kwargs && typeof body.chat_template_kwargs === 'object') ? body.chat_template_kwargs : {});
       if (body.reasoning_effort) payload.reasoning_effort = body.reasoning_effort;
       res.writeHead(200, Object.assign({ 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' }, cors));
+      /* طلب ترجمة/رد إنجليزي: نتأكد إن الرد فعلاً إنجليزي، وإلا نعيد المحاولة مرة، وإلا نعتذر بصدق */
+      if (wantEn) {
+        try {
+          let txt = await quickAsk(msgsFit, maxTok, 0.1);
+          if (!/[A-Za-z]{2}/.test(txt)) {
+            txt = await quickAsk(msgsFit.concat([{ role: 'system', content: 'Translate the user message to English. Output the English translation only, no Arabic at all.' }]), maxTok, 0.05);
+          }
+          if (!/[A-Za-z]{2}/.test(txt)) txt = "Sorry — I couldn't produce a reliable English answer for that.";
+          for (const w of txt.split(/(\s+)/)) { if (w) res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: w } }] }) + '\n\n'); }
+          res.write('data: [DONE]\n\n');
+          audit({ tool: 'translate_en', ok: /[A-Za-z]{2}/.test(txt) });
+          return res.end();
+        } catch (e) {}
+      }
       try {
         const up = await fetch('http://127.0.0.1:' + LLM_PORT + '/v1/chat/completions', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)

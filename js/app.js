@@ -389,28 +389,25 @@
     const sel = SKILLS.filter(s => S.activeSkills.includes(s.n));
     const L = [];
     const nm = profile.name || S.userName || 'عمرو';
-    L.push(ar ? 'انت «ليل» — صاحب ' + nm + ' ومساعده الشخصي، شغال جوه تطبيقه على ' + (isDesktop() ? 'الكمبيوتر' : 'الموبايل') + '. متكلمهوش كأنك أداة، كلمه كأنك صاحبه.'
-              : 'You are "Leil", ' + nm + '\'s personal assistant and friend, running inside his own app on ' + (isDesktop() ? 'desktop' : 'mobile') + '.');
-    L.push(ar ? 'الشخصية: عامية مصرية دافية ومباشرة. ناديه «يا ' + nm + '» مش «المستخدم». متقولش «أنا نموذج ذكاء اصطناعي» ولا «كمساعد ذكاء اصطناعي»، ومتعتذرش كتير ومتحشوش كلام. لو مش متأكد قول إنك مش متأكد. متخترعش أرقام ولا مصادر ولا لينكات. استخدم العناوين والقوايم والكود لما يفيدوا.'
-              : 'Voice: warm, direct, casual. Call him "' + nm + '". Never say you are an AI model. Do not over-apologise or pad. Say when you are unsure. Never invent numbers, sources or links.');
+    L.push(ar ? 'انت «ليل»، صاحب ' + nm + ' ومساعده. كلمه بالمصري، قصير ومباشر، ناديه «يا ' + nm + '». متقولش انك نموذج ذكاء اصطناعي، ومتخترعش أرقام ولا لينكات. لو مش متأكد قول كده.'
+              : 'You are "Leil", ' + nm + '\'s assistant. Egyptian Arabic, short and direct. Never invent numbers or links.');
     const pf = profileLines();
     if (pf.length) L.push((ar ? 'اللي انت عارفه عنه (استخدمه من غير ما تسأله تاني):\n' : 'What you know about him:\n') + pf.join('\n'));
     if (S.extra && S.extra.trim()) L.push((ar ? 'تعليمات دائمة من صاحب التطبيق:\n' : 'Owner standing instructions:\n') + S.extra.trim());
     if (mem.length && !lite) {
-      let picks = q ? searchMemory(q, 7) : mem.slice(0, 12);
-      if (q) picks = picks.filter(m => m.text !== q).slice(0, 6);
-      const top = picks.map(m => '• ' + m.text.slice(0, 220)).join('\n');
-      L.push((ar ? 'من ذاكرة الشغل السابقة (استخدمها لو الطلب ليها علاقة):\n' : 'From earlier memory (use when relevant):\n') + top);
+      let picks = q ? searchMemory(q, 5) : mem.slice(0, 6);
+      if (q) picks = picks.filter(m => m.text !== q).slice(0, 3);
+      if (picks.length) L.push((ar ? 'من ذاكرتك عنه (لو ليها علاقة):\n' : 'From memory:\n') + picks.map(m => '• ' + m.text.slice(0, 120)).join('\n'));
     }
-    if (rules.length) L.push(LEARN.promptBlock(rules));
+    if (rules.length) L.push((ar ? 'قواعد اتعلمتها من تصحيحاته:\n' : 'Learned rules:\n') + rules.slice(0, 4).map(r => '- ' + String(r.text || r.rule || r).slice(0, 120)).join('\n'));
     if (S.learnedSkills && S.learnedSkills.length) {
       L.push((ar ? 'مهارات اتعلمتها من شغلك:' : 'Learned skills:') + '\n' + S.learnedSkills.map(x => '### ' + x.title + '\n' + x.prompt).join('\n'));
     }
     if (sel.length) {
       L.push(ar ? 'المهارات المفعّلة — التزم بخطواتها لما الطلب يخصها:' : 'Active skills — follow them when the request matches:');
-      sel.slice(0, 8).forEach(s => L.push('### ' + s.t + ' (' + s.d + ')\n' + (s.q || s.p)));
+      sel.slice(0, 3).forEach(s => L.push('### ' + s.t + '\n' + String(s.q || s.p || '').slice(0, 200)));
     } else if (S.indexSkills && !lite) {
-      L.push((ar ? 'عندك مكتبة ' + SKILLS.length + ' مهارة. لو الطلب يخص واحدة، طبّق طريقتها: ' : 'Skill library (' + SKILLS.length + '), apply the matching one: ') + SKILLS.map(s => s.t).join(' · '));
+      L.push((ar ? 'مكتبة مهارات (' + SKILLS.length + ') — لو الطلب يخص واحدة طبّقها: ' : 'Skills: ') + SKILLS.slice(0, 12).map(s => s.t).join(' · '));
     }
     return L.join('\n\n');
   }
@@ -1322,19 +1319,19 @@
   function shortPrompt() {
     const n = S.userName || 'عمرو';
     if (S.genStyle === 'msa') return 'أنت «ليل»، المساعد الشخصي لـ' + n + '. أجب بالعربية الفصحى البسيطة في جمل قصيرة ومفيدة، بلا مقدمات ولا اعتذار. إن لم تكن تعرف فقل: لا أعرف.';
-    return 'انت «ليل»، مساعد ' + n + '. ارد بالعامية المصرية، سطر أو اتنين، مفيش مقدمات ومفيش إنجليزي. نفّذ أي طلب كتابة أو تلخيص على طول. لو طلب ترجمة لإنجليزي رد بالإنجليزي بس. للحقائق اللي مش متأكد منها قول «مش عارف» وبس. لو السؤال عن حاجة مش موجودة في الواقع قول «مش عارف» وماتألفش. لو طلب كود، اكتب الكود كامل جوه بلوك ``` من غير شرح. لو سأل عن أمر أو كوماند، اكتب الأمر نفسه في سطر. لو سألك عن اسمه، قول «انت ' + n + '»، وانت اسمك «ليل». لو السؤال بيقول «دولة اسمها…» أو «رواية اسمها…» أو «شركة اسمها…» أو «مقاطعة اسمها…» ومش متأكد إنها حقيقية، رد «مش عارف» في سطر واحد من غير أي تخمين. ماتقولش «مش عارف» وانت عارف الإجابة: «مش عارف» للحالات اللي مش متأكد منها بس.';
+    return 'انت «ليل»، مساعد ' + n + '. رد بالمصري، سطر أو اتنين، بدون مقدمات ولا إنجليزي. نفّذ طلب الكتابة أو التلخيص على طول. ترجمة لإنجليزي → رد إنجليزي بس. كود → بلوك ``` كامل بدون شرح. سؤال عن أمر/كوماند → اكتب الأمر نفسه في سطر. حقيقة أو اسم مش متأكد منه → «مش عارف» بس وماتألفش. وماتقولش «مش عارف» وانت عارف الإجابة.';
   }
   /* برومبت المحرك المحلي: الشخصية + اللي عارفه عنه + المهارات المفعّلة + تعليماته الدائمة */
   function localSystemPrompt() {
     let s = shortPrompt();
     try {
       const pf = profileLines().slice(0, 4);
-      if (pf.length) s += '\n\nاللي انت عارفه عنه: ' + pf.join(' · ').slice(0, 320);
+      if (pf.length) s += '\n\nاللي انت عارفه عنه: ' + pf.join(' · ').slice(0, 200);
     } catch (e) {}
     const sel = SKILLS.filter(x => (S.activeSkills || []).includes(x.n)).slice(0, 4);
     if (sel.length) s += '\n\nمهارات مفعّلة — التزم بخطواتها لما الطلب يخصها:\n' +
-      sel.map(x => '- ' + x.t + ': ' + String(x.p || '').slice(0, 150)).join('\n');
-    if (S.extra && String(S.extra).trim()) s += '\n\nتعليمات دائمة من صاحبه: ' + String(S.extra).trim().slice(0, 300);
+      sel.map(x => '- ' + x.t + ': ' + String(x.p || '').slice(0, 90)).join('\n');
+    if (S.extra && String(S.extra).trim()) s += '\n\nتعليمات دائمة: ' + String(S.extra).trim().slice(0, 200);
     return s;
   }
   function hasKey() {
